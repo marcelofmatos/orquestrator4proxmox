@@ -566,6 +566,22 @@ describe('VmService (apoio ao worker de fila)', () => {
       expect.objectContaining({ tags: 'cliente;fila', description: 'marca' }));
   });
 
+  it('create grava a description já no clone (VM nunca existe sem a marca do job)', async () => {
+    const client = clientWith();
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.create({ templateId: 998, name: 'acme2', description: 'marca', start: false });
+    expect(client.post).toHaveBeenCalledWith('/nodes/n1/qemu/998/clone',
+      { newid: 103, name: 'acme2', full: 1, storage: 'local-zfs', description: 'marca' });
+  });
+
+  it('create sem description mantém o corpo do clone como antes', async () => {
+    const client = clientWith();
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.create({ templateId: 998, name: 'acme3', start: false });
+    expect(client.post).toHaveBeenCalledWith('/nodes/n1/qemu/998/clone',
+      { newid: 103, name: 'acme3', full: 1, storage: 'local-zfs' });
+  });
+
   it('getDescription devolve undefined quando a Notes não é string', async () => {
     const client = fakeClient({
       get: vi.fn(async (path: string) => (path === '/nodes/n2/qemu/120/config' ? { description: 123 } : {})),

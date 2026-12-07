@@ -172,6 +172,8 @@ export class VmService {
     const newid = parseInt(await this.px.get<string>('/cluster/nextid'), 10);
     const upid = await this.px.post<string>(`/nodes/${node}/qemu/${input.templateId}/clone`, {
       newid, name: input.name, full: 1, storage: this.targetStorage,
+      // a marca do job precisa existir desde o clone: retentativa reconhece a VM mesmo se o processo cair
+      ...(input.description !== undefined ? { description: input.description } : {}),
     });
     await this.waitTask(node, upid);
 
