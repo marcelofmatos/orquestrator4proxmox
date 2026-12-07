@@ -24,6 +24,15 @@ describe('renderValue', () => {
   });
 });
 
+describe('valores da fila ficam literais', () => {
+  it('{{x}} e $& dentro do valor não são reinterpretados', () => {
+    const ctx = { job: { a: '{{x}}', b: '$&' }, x: 'NO' };
+    expect(renderText('{{job.a}}|{{job.b}}', ctx)).toBe('{{x}}|$&');
+    expect(renderValue({ k: 'p-{{job.a}}-{{job.b}}' }, ctx)).toEqual({ k: 'p-{{x}}-$&' });
+  });
+  it('getPath não lê __proto__', () => expect(getPath({}, '__proto__')).toBeUndefined());
+});
+
 describe('renderText', () => {
   it('sempre devolve string', () => expect(renderText('{{vm.id}}', { vm: { id: 5 } })).toBe('5'));
   it('valor ausente vira vazio', () => expect(renderText('{{x}}', {})).toBe(''));

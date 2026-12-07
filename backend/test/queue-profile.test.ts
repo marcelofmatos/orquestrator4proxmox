@@ -63,7 +63,35 @@ describe('parseProfile', () => {
   });
 });
 
+describe('parseProfile — robustez', () => {
+  it('erro de validação não vaza segredo expandido', () => {
+    const claim = { ...(rawProfile().claim as object), method: 'Bearer ${env:FILA_TOKEN}' };
+    let msg = '';
+    try { profile({ claim }); } catch (e) { msg = (e as Error).message; }
+    expect(msg).toMatch(/claim\.method/);
+    expect(msg).not.toContain('segredo-123');
+  });
+  it('name_pattern inválido vira erro de perfil', () => {
+    expect(() => profile({ vm: { ...(rawProfile().vm as object), name_pattern: '(' } }))
+      .toThrow(/perfil de fila inválido: vm\.name_pattern: regex inválida/);
+  });
+  it('variável de ambiente vazia conta como ausente', () => {
+    expect(() => parseProfile(rawProfile(), { FILA_URL: 'https://x', FILA_TOKEN: '' })).toThrow(/FILA_TOKEN/);
+  });
+  it('empty_when sem == é rejeitado', () => {
+    const claim = { ...(rawProfile().claim as object), empty_when: 'result' };
+    expect(() => profile({ claim })).toThrow(/claim\.empty_when/);
+  });
+});
+
 describe('loadProfile (SPEC T1/T2)', () => {
+  it('YAML quebrado não vaza o texto da fonte', () => {
+    const f = tmpFile('token: ghp_SEGREDOXYZ\n  : [quebrado\n');
+    let msg = '';
+    try { loadProfile(f, env); } catch (e) { msg = (e as Error).message; }
+    expect(msg).toMatch(/YAML inválido/);
+    expect(msg).not.toContain('ghp_SEGREDOXYZ');
+  });
   it('sem arquivo configurado = worker desligado', () => {
     expect(loadProfile(undefined, env)).toBeNull();
   });

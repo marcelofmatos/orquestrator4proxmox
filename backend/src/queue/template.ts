@@ -35,5 +35,5 @@ export function renderValue(v: unknown, ctx: Ctx): unknown {
 
 export function renderText(tpl: string, ctx: Ctx): string {
   const r = renderString(tpl, ctx);
-  return r === undefined || r === null ? '' : String(r);
+  return r === null ? '' : String(r);
 }

@@ -68,7 +68,9 @@ const schema = z.object({
     allowed_plans: z.array(z.string()).default([]),
     tag: z.string().regex(/^[a-z0-9-]+$/).default('fila'),
     name: z.string().default('{{job.client}}'),
-    name_pattern: z.string().default(DEFAULT_NAME_PATTERN).transform((s) => new RegExp(s)),
+    name_pattern: z.string().default(DEFAULT_NAME_PATTERN)
+      .refine((s) => { try { new RegExp(s); return true; } catch { return false; } }, 'regex inválida')
+      .transform((s) => new RegExp(s)),
     reserved_names: z.array(z.string()).default([]).transform((a) => a.map((s) => s.toLowerCase())),
     guest_agent_timeout_s: z.number().int().positive().default(300),
     unique_check: z.object({
@@ -90,10 +92,20 @@ const schema = z.object({
 
 export type QueueProfile = z.infer<typeof schema>;
 
+/** Mensagens do zod podem ecoar o valor recebido (já com segredos expandidos): nunca repassá-las. */
+function issueText(i: z.ZodIssue): string {
+  switch (i.code) {
+    case 'custom': return i.message;
+    case 'invalid_type': return `esperado ${i.expected}`;
+    case 'invalid_enum_value': return `valor inválido (esperado: ${i.options.join(', ')})`;
+    default: return i.code;
+  }
+}
+
 export function parseProfile(raw: unknown, env: Env): QueueProfile {
   const r = schema.safeParse(expandEnv(raw, env));
   if (!r.success) {
-    const msg = r.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ');
+    const msg = r.error.issues.map((i) => `${i.path.join('.')}: ${issueText(i)}`).join('; ');
     throw new Error(`perfil de fila inválido: ${msg}`);
   }
   return r.data;
@@ -102,7 +114,14 @@ export function parseProfile(raw: unknown, env: Env): QueueProfile {
 /** null = worker desligado (sem arquivo ou enabled != true). Inválido + ligado = lança. */
 export function loadProfile(file: string | undefined, env: Env = process.env): QueueProfile | null {
   if (!file) return null;
-  const raw = parse(readFileSync(file, 'utf8')) as Record<string, unknown> | null;
+  let raw: Record<string, unknown> | null;
+  try {
+    raw = parse(readFileSync(file, 'utf8')) as Record<string, unknown> | null;
+  } catch (e) {
+    // o texto do erro do parser inclui a linha-fonte, que pode conter segredo colado
+    const line = (e as { linePos?: Array<{ line: number }> }).linePos?.[0]?.line;
+    throw new Error(`perfil de fila: YAML inválido em ${file}${line ? ` (linha ${line})` : ''}`);
+  }
   if (!raw || raw.enabled !== true) return null;
   return parseProfile(raw, env);
 }
