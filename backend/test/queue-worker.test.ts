@@ -24,7 +24,6 @@ function deps(over: Partial<WorkerDeps> = {}) {
       ensureRunning: vi.fn(async () => {}),
       configureClone: vi.fn(async () => {}),
     },
-    clientTag: 'cliente',
     writeContext: vi.fn(async () => {}),
     resolve: vi.fn(async () => false),
     log: (e) => { logs.push(e); },
@@ -110,13 +109,13 @@ describe('QueueWorker.process', () => {
     expect(d.vms.configureClone).toHaveBeenCalledTimes(1);
   });
 
-  it('retentativa de VM já configurada (tags completas): não reconfigura', async () => {
+  it('retentativa com tags completas também reconfigura (queda entre a config e o resize; é idempotente)', async () => {
     const vm = { vmid: 120, name: 'acme', node: 'n2', status: 'stopped', type: 'qemu', tags: 'cliente;fila' };
     const { d } = deps();
     d.vms.findByName = vi.fn(async () => [vm]);
     d.vms.getDescription = vi.fn(async () => buildJobMarker('job-1'));
     expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('created');
-    expect(d.vms.configureClone).not.toHaveBeenCalled();
+    expect(d.vms.configureClone).toHaveBeenCalledTimes(1);
     expect(d.vms.ensureRunning).toHaveBeenCalledWith(vm);
   });
 

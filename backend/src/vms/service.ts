@@ -237,6 +237,17 @@ export class VmService {
     return vm.template === 1 && !parseTags(vm.tags).some((t) => this.policy.hiddenTags.includes(t));
   }
 
+  /**
+   * Planos de um template ofertável; null se ausente ou não ofertável. Erro ao ler a config
+   * propaga (diferente de listTemplates): quem chama distingue Proxmox instável de plano ausente.
+   */
+  async templatePlans(templateId: number): Promise<Record<string, Plan> | null> {
+    const tpl = (await this.resources()).find((v) => v.vmid === templateId);
+    if (!tpl || !this.isOfferableTemplate(tpl)) return null;
+    const cfg = await this.px.get<Record<string, unknown>>(`/nodes/${tpl.node}/qemu/${templateId}/config`);
+    return parsePlans(typeof cfg.description === 'string' ? cfg.description : '');
+  }
+
   async listTemplates() {
     const templates = (await this.resources()).filter((v) => this.isOfferableTemplate(v));
     // a "nota" do Proxmox fica no campo `description` da config da VM

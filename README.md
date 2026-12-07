@@ -114,8 +114,9 @@ de YAML mostra só arquivo e linha).
   criação (clone, configuração, ligar a VM) reporta `failed` com `proxmox_failed`.
 - **Idempotência:** a marca `<!-- o4p-job id=… -->` vai nas Notes **já no clone**. Mesmo job = retentativa
   (não clona de novo). Se a VM do job ainda estiver bloqueada (clone em andamento), o pedido é adiado. Se ela
-  existe mas não tem a tag de cliente ou `vm.tag` (o clone passou de `vm.clone_timeout_s` ou o processo caiu
-  antes da configuração), a retentativa aplica tags, plano, Notes e disco antes de ligá-la. Outro
+  existe, a retentativa sempre reaplica tags, plano, Notes e disco antes de ligá-la (o clone pode ter passado
+  de `vm.clone_timeout_s` ou o processo pode ter caído antes ou no meio da configuração). Reaplicar é inofensivo:
+  o disco só cresce quando está menor que o plano. Outro
   job com o mesmo nome = conflito. A marca tem limite de 8 KiB (acima disso, `invalid_job`).
 - **Contexto na VM:** `/etc/o4p/job.json` (0600, dentro de `/etc/o4p` com 0700), gravado pelo guest agent,
   para o Ansible confirmar à fila. O JSON tem limite de 60 KiB e não leva segredos. O `lease.until` gravado é
@@ -130,7 +131,8 @@ de YAML mostra só arquivo e linha).
   igual a uma tag oculta. Perfil com `enabled` diferente de `true` só registra uma linha dizendo que o worker
   está desligado.
 - **Checagem no Proxmox antes de iniciar:** o worker confere que `vm.template_id` é um template ofertável e que
-  o plano fixo existe nele. Com o Proxmox fora, o painel sobe normalmente e o worker loga `worker de fila
+  o plano fixo existe nele (com plano vindo do pedido, cada item de `vm.allowed_plans`). Com o Proxmox fora
+  (inclusive falha ao ler a config do template), o painel sobe normalmente e o worker loga `worker de fila
   aguardando Proxmox: …` e tenta de novo com o backoff (`poll_interval_s` dobrando até `backoff_max_s`). Se o
   Proxmox responde e a checagem falha, o worker loga o erro uma vez e não inicia (o painel segue no ar);
   corrija o perfil e reinicie.
@@ -217,9 +219,7 @@ sequenceDiagram
         opt nome livre
             W->>P: clone do template com Notes o4p-job
         end
-        opt nome livre, ou retentativa com VM sem as tags
-            W->>P: tags, plano, Notes e disco
-        end
+        W->>P: tags, plano, Notes e disco
         W->>P: garante a VM ligada
         W->>V: grava /etc/o4p/job.json pelo guest agent
         W->>Q: report created

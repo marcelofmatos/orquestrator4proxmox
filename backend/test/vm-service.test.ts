@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { VmService } from '../src/vms/service.js';
-import { NotFoundError, AppError } from '../src/errors.js';
+import { NotFoundError, AppError, ProxmoxError } from '../src/errors.js';
 
 const policy = { clientTag: 'cliente', hiddenTags: ['mgmt', 'infra'] };
 const resources = [
@@ -656,5 +656,31 @@ describe('VmService.create: espera do clone configurável', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe('VmService.templatePlans (preflight do worker)', () => {
+  it('lê os planos do template ofertável', async () => {
+    const svc = new VmService(fakeClient() as any, policy, 'local-zfs');
+    expect(Object.keys((await svc.templatePlans(998))!)).toEqual(['padrao', 'extendido']);
+  });
+
+  it('template ausente, oculto ou VM comum = null', async () => {
+    const svc = new VmService(fakeClient() as any, policy, 'local-zfs');
+    expect(await svc.templatePlans(5)).toBeNull();
+    expect(await svc.templatePlans(997)).toBeNull();
+    expect(await svc.templatePlans(101)).toBeNull();
+  });
+
+  it('falha ao ler a config do template propaga (não vira "sem planos")', async () => {
+    const base = fakeClient();
+    const client = fakeClient({
+      get: vi.fn(async (path: string) => {
+        if (path === '/nodes/n1/qemu/998/config') throw new ProxmoxError('erro proxmox 500');
+        return base.get(path);
+      }),
+    });
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await expect(svc.templatePlans(998)).rejects.toBeInstanceOf(ProxmoxError);
   });
 });

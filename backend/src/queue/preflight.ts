@@ -2,7 +2,8 @@
 import type { QueueProfile } from './profile.js';
 
 export interface TemplateLister {
-  listTemplates(): Promise<Array<{ vmid: number; plans: Record<string, unknown> }>>;
+  /** null = template ausente ou não ofertável; lança se o Proxmox não responder. */
+  templatePlans(templateId: number): Promise<Record<string, unknown> | null>;
 }
 
 /** Perfil incoerente com o ambiente: tentar de novo não resolve, só corrigir o perfil. */
@@ -16,11 +17,20 @@ export function checkProfileConfig(p: QueueProfile, hiddenTags: string[]): void 
 }
 
 async function checkTemplate(p: QueueProfile, vms: TemplateLister): Promise<void> {
-  const tpl = (await vms.listTemplates()).find((t) => t.vmid === p.vm.template_id);
-  if (!tpl) throw new PreflightConfigError(`perfil de fila: vm.template_id ${p.vm.template_id} não é um template ofertável`);
+  const id = p.vm.template_id;
+  const plans = await vms.templatePlans(id);
+  if (!plans) throw new PreflightConfigError(`perfil de fila: vm.template_id ${id} não é um template ofertável`);
   const plan = p.vm.plan;
-  if (plan !== undefined && !plan.includes('{{') && !Object.hasOwn(tpl.plans, plan)) {
-    throw new PreflightConfigError(`perfil de fila: vm.plan '${plan}' não existe no template ${p.vm.template_id}`);
+  if (plan === undefined) return;
+  if (!plan.includes('{{')) {
+    if (!Object.hasOwn(plans, plan)) {
+      throw new PreflightConfigError(`perfil de fila: vm.plan '${plan}' não existe no template ${id}`);
+    }
+    return;
+  }
+  const missing = p.vm.allowed_plans.find((a) => !Object.hasOwn(plans, a));
+  if (missing !== undefined) {
+    throw new PreflightConfigError(`perfil de fila: vm.allowed_plans '${missing}' não existe no template ${id}`);
   }
 }
 
@@ -65,6 +75,8 @@ export async function startWhenReady(
       delay = Math.min(delay * 2, max);
       continue;
     }
+    // SIGTERM durante a última checagem: não inicia o que o desligamento não vai parar
+    if (o.signal?.aborted) return 'stopped';
     o.start();
     return 'started';
   }
