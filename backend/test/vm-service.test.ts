@@ -565,4 +565,21 @@ describe('VmService (apoio ao worker de fila)', () => {
     expect(client.put).toHaveBeenCalledWith('/nodes/n1/qemu/103/config',
       expect.objectContaining({ tags: 'cliente;fila', description: 'marca' }));
   });
+
+  it('getDescription devolve undefined quando a Notes não é string', async () => {
+    const client = fakeClient({
+      get: vi.fn(async (path: string) => (path === '/nodes/n2/qemu/120/config' ? { description: 123 } : {})),
+    });
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    expect(await svc.getDescription(extra[0] as any)).toBeUndefined();
+  });
+
+  it('create sem description não envia a propriedade e extraTags vazio mantém só a tag de cliente', async () => {
+    const client = clientWith();
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.create({ templateId: 998, name: 'acme3', extraTags: [], start: false });
+    const payload = (client.put.mock.calls as any[]).find((c) => c[0] === '/nodes/n1/qemu/103/config')![1];
+    expect(payload.tags).toBe('cliente');
+    expect(payload).not.toHaveProperty('description');
+  });
 });

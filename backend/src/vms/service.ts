@@ -126,9 +126,9 @@ export class VmService {
     return (await this.resources()).filter((v) => (v.name ?? '').toLowerCase() === wanted);
   }
 
-  async getDescription(vm: ClusterVm): Promise<unknown> {
+  async getDescription(vm: ClusterVm): Promise<string | undefined> {
     const cfg = await this.px.get<Record<string, unknown>>(`/nodes/${vm.node}/qemu/${vm.vmid}/config`);
-    return cfg.description;
+    return typeof cfg.description === 'string' ? cfg.description : undefined;
   }
 
   async ensureRunning(vm: ClusterVm): Promise<void> {
