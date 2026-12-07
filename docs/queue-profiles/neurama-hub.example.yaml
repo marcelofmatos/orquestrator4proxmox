@@ -1,0 +1,36 @@
+# Perfil do worker de fila para o HUB Neurama (função hub-provisioning).
+# Segredos só por env: QUEUE_URL e QUEUE_TOKEN no .env da stack (nunca no arquivo).
+# Os "action" de report dependem do contrato com o dono do HUB. Enquanto não
+# fechar, deixe report vazio: o worker só cria a VM e registra no log.
+enabled: true
+poll_interval_s: 30
+http:
+  url: ${env:QUEUE_URL}
+  headers:
+    Authorization: "Bearer ${env:QUEUE_TOKEN}"
+claim:
+  method: POST
+  body: { action: claim }
+  empty_when: "result == null"
+  map:
+    id: result.jobId
+    client: result.neuName          # trocar pelo campo do slug do cliente quando confirmado
+    lease.id: result.leaseId
+    lease.until: result.leaseUntil
+  accept_when:
+    result.stage: pagamento_confirmado
+report: {}
+vm:
+  template_id: 901
+  plan: padrao
+  tag: hub
+  name: "{{job.client}}"
+  reserved_names: [operacao, vpn-nhw, vpn-imfxtech, www, teste]
+  unique_check:
+    dns:
+      - { server: 10.10.10.2, suffix: nhw.internal }
+      - { server: 10.20.20.2, suffix: imfxtech.internal }
+    # Atenção: não use public_hosts sob domínio com DNS wildcard (ex.: *.marcelomatos.dev),
+    # pois todo nome resolveria e daria conflito. Só habilite com domínio sem wildcard.
+    public_hosts: ["web.chat.{{name}}.vps.neuramatech.com"]
+guest_context: [result.orderRef, result.vmName]

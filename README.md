@@ -89,8 +89,97 @@ sequenceDiagram
 | `JWT_SECRET` | sim | — | Segredo dos tokens de sessão (`openssl rand -hex 32`) |
 | `SESSION_TTL` | não | `8h` | Duração da sessão |
 | `PORT` | não | `8080` | Porta interna do container |
+| `QUEUE_PROFILE_FILE` | não | — | Caminho do perfil YAML do worker de fila (sem ele o worker não inicia) |
 
 Veja [`backend/.env.example`](backend/.env.example).
+
+## Worker de fila (opcional)
+
+Consome uma fila HTTP externa e cria uma VM por pedido. É genérico: rotas, cabeçalhos, corpos e nomes de
+campo ficam num **perfil YAML** (`QUEUE_PROFILE_FILE`). Sem perfil, ou com `enabled: false`, o painel funciona
+como antes. Perfil inválido com `enabled: true` impede o boot (os erros de perfil nunca ecoam valores, e erro
+de YAML mostra só arquivo e linha).
+
+- **Polling:** `claim` a cada `poll_interval_s`, um pedido por vez, backoff exponencial em erro. Depois de
+  `created` o worker drena a fila sem esperar. Depois de `failed` espera `poll_interval_s`, para uma fila
+  envenenada não girar quente.
+- **Configuração da VM:** template, plano e tag vêm só do perfil. O nome vem do pedido (`vm.name`), validado
+  por `name_pattern` e `reserved_names`.
+- **Nome nunca de outra máquina:** checa VMs e templates do cluster inteiro, os pares `{server, suffix}` de
+  `unique_check.dns` e os `public_hosts`. No DNS, NXDOMAIN e NOERROR sem registro A/AAAA (negação compacta,
+  como no Cloudflare) significam nome livre. Registro A/AAAA é conflito (`name_conflict`). Qualquer outra
+  falha (timeout, SERVFAIL, REFUSED) **adia** o pedido, sem criar nada e sem reportar: o lease vence e o
+  item volta.
+- **Idempotência:** a marca `<!-- o4p-job id=… -->` vai nas Notes **já no clone**. Mesmo job = retentativa
+  (não clona de novo). Se a VM do job ainda estiver bloqueada (clone em andamento), o pedido é adiado. Outro
+  job com o mesmo nome = conflito. A marca tem limite de 8 KiB (acima disso, `invalid_job`).
+- **Contexto na VM:** `/etc/o4p/job.json` (0600, dentro de `/etc/o4p` com 0700), gravado pelo guest agent,
+  para o Ansible confirmar à fila. O JSON tem limite de 60 KiB e não leva segredos.
+- **Logs:** JSON por etapa (`component: queue-worker`), sem segredos. Pedidos adiados aparecem como
+  `job_deferred`.
+- **Rede:** o container precisa alcançar os DNS de `unique_check.dns`.
+- **Wildcard:** não use `public_hosts` sob um domínio com DNS wildcard (ex.: `*.marcelomatos.dev` tem um CNAME
+  wildcard), porque todo nome resolveria e daria conflito.
+- **Desligamento:** em `SIGTERM`/`SIGINT` o worker termina o job em andamento (nunca corta um clone) e só
+  então o servidor fecha.
+
+Exemplo: [`docs/queue-profiles/neurama-hub.example.yaml`](docs/queue-profiles/neurama-hub.example.yaml)
+(segredos só como `${env:QUEUE_URL}` e `${env:QUEUE_TOKEN}`).
+
+### Arquitetura do worker
+
+```mermaid
+flowchart LR
+    Q["Fila HTTP externa<br/>claim · report"]
+    subgraph app ["Container orquestrator4proxmox"]
+        prof["Perfil YAML<br/>QUEUE_PROFILE_FILE"]
+        w["Worker de fila<br/>polling"]
+        uniq["Checagem de unicidade"]
+        vs["VmService / ProxmoxClient"]
+        prof --> w
+        w --> uniq
+        w --> vs
+    end
+    dns["DNS internos e publico"]
+    pve["API Proxmox"]
+    vm["VM nova<br/>/etc/o4p/job.json"]
+
+    w -->|"HTTPS + token"| Q
+    uniq -->|"DNS"| dns
+    vs -->|"HTTPS API token"| pve
+    vs -->|"guest agent"| vm
+```
+
+### Fluxo do worker
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Worker
+    participant Q as Fila HTTP
+    participant D as DNS
+    participant P as Proxmox
+    participant V as VM
+    loop a cada poll_interval_s
+        W->>Q: claim
+        Q-->>W: pedido ou fila vazia
+    end
+    W->>W: map, accept_when e valida o nome
+    W->>P: busca o nome no cluster
+    W->>D: resolve o nome nos sufixos e hosts publicos
+    alt conflito ou nome invalido
+        W->>Q: report failed
+    else DNS ou Proxmox sem resposta, ou VM do job em clone
+        W->>W: adia, sem report, o lease vence
+    else nome livre ou retentativa do mesmo job
+        opt nome livre
+            W->>P: clone do template com Notes o4p-job
+        end
+        W->>P: garante a VM ligada
+        W->>V: grava /etc/o4p/job.json pelo guest agent
+        W->>Q: report created
+    end
+```
 
 ## Uso (Docker)
 
