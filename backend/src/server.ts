@@ -47,13 +47,17 @@ function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
   });
   worker.start();
   console.log(`worker de fila ativo: template ${profile.vm.template_id}, intervalo ${profile.poll_interval_s}s`);
+  let closing = false;
   const shutdown = async () => {
+    if (closing) return;
+    closing = true;
     await worker.stop();
     await app.close();
     process.exit(0);
   };
-  process.once('SIGTERM', shutdown);
-  process.once('SIGINT', shutdown);
+  const onSignal = () => { shutdown().catch((e) => { console.error(e); process.exit(1); }); };
+  process.once('SIGTERM', onSignal);
+  process.once('SIGINT', onSignal);
 }
 
 app.listen({ host: '0.0.0.0', port: cfg.port })

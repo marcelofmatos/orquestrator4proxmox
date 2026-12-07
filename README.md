@@ -103,8 +103,9 @@ de YAML mostra só arquivo e linha).
 - **Polling:** `claim` a cada `poll_interval_s`, um pedido por vez, backoff exponencial em erro. Depois de
   `created` o worker drena a fila sem esperar. Depois de `failed` espera `poll_interval_s`, para uma fila
   envenenada não girar quente.
-- **Configuração da VM:** template, plano e tag vêm só do perfil. O nome vem do pedido (`vm.name`), validado
-  por `name_pattern` e `reserved_names`.
+- **Configuração da VM:** template e tag vêm só do perfil. O plano é fixo no perfil **ou** vem do pedido
+  (`{{…}}`), sempre limitado a `vm.allowed_plans` (o plano fixo também é limitado pela lista, quando ela
+  existe). O nome vem do pedido (`vm.name`), validado por `name_pattern` e `reserved_names`.
 - **Nome nunca de outra máquina:** checa VMs e templates do cluster inteiro, os pares `{server, suffix}` de
   `unique_check.dns` e os `public_hosts`. No DNS, NXDOMAIN e NOERROR sem registro A/AAAA (negação compacta,
   como no Cloudflare) significam nome livre. Registro A/AAAA é conflito (`name_conflict`). Qualquer outra
@@ -120,11 +121,39 @@ de YAML mostra só arquivo e linha).
 - **Rede:** o container precisa alcançar os DNS de `unique_check.dns`.
 - **Wildcard:** não use `public_hosts` sob um domínio com DNS wildcard (ex.: `*.marcelomatos.dev` tem um CNAME
   wildcard), porque todo nome resolveria e daria conflito.
+- **Fail-fast:** `QUEUE_PROFILE_FILE` apontando para um arquivo inexistente aborta o boot.
 - **Desligamento:** em `SIGTERM`/`SIGINT` o worker termina o job em andamento (nunca corta um clone) e só
   então o servidor fecha.
 
 Exemplo: [`docs/queue-profiles/neurama-hub.example.yaml`](docs/queue-profiles/neurama-hub.example.yaml)
 (segredos só como `${env:QUEUE_URL}` e `${env:QUEUE_TOKEN}`).
+
+### Chaves do perfil
+
+| Chave | Default | Descrição |
+|---|---|---|
+| `enabled` | `false` | Liga o worker |
+| `poll_interval_s` | `30` | Intervalo entre perguntas à fila |
+| `backoff_max_s` | `600` | Teto do backoff em caso de erro |
+| `http.url` | — | Endpoint da fila |
+| `http.headers` | `{}` | Cabeçalhos de todas as requisições (autenticação, via `${env:NOME}`) |
+| `http.timeout_s` | `30` | Timeout por requisição |
+| `claim.method` / `claim.body` | `POST` / — | Requisição que pede e reserva um item |
+| `claim.empty_when` | — | `caminho == valor`: quando verdadeiro, a fila está vazia |
+| `claim.map` | — | `campo do Job: caminho na resposta`. `id` e `client` são obrigatórios |
+| `claim.accept_when` | — | `caminho: valor` (todos precisam bater). Item que não bate é recusado (`not_accepted`) |
+| `report.created` / `report.failed` / `report.renew` | — | Requisições opcionais, com `method`, `body` (templates `{{…}}`) e `url` (default `http.url`) |
+| `vm.template_id` | — | Template a clonar |
+| `vm.plan` | — | Plano do template: fixo (`padrao`) ou do pedido (`"{{job.attrs.result.plan}}"`) |
+| `vm.allowed_plans` | `[]` | Planos aceitos. Obrigatório quando `vm.plan` tem `{{…}}`. Se preenchido, vale também para o plano fixo |
+| `vm.tag` | `fila` | Tag extra na VM, somada à tag de cliente do o4p |
+| `vm.name` | `{{job.client}}` | Template do nome da VM |
+| `vm.name_pattern` | `^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$` | Formato aceito (rótulo DNS de até 32 caracteres) |
+| `vm.reserved_names` | `[]` | Nomes proibidos |
+| `vm.guest_agent_timeout_s` | `300` | Espera máxima pelo guest agent antes de gravar o contexto |
+| `vm.unique_check.dns` | `[]` | Pares `{server, suffix}`: resolve `<nome>.<suffix>` naquele servidor |
+| `vm.unique_check.public_hosts` | `[]` | Templates de nomes públicos que não podem existir. Não usar sob DNS wildcard |
+| `guest_context` | `[]` | Caminhos de `attrs` copiados para `/etc/o4p/job.json` |
 
 ### Arquitetura do worker
 
@@ -167,7 +196,7 @@ sequenceDiagram
     W->>W: map, accept_when e valida o nome
     W->>P: busca o nome no cluster
     W->>D: resolve o nome nos sufixos e hosts publicos
-    alt conflito ou nome invalido
+    alt falha de validacao, conflito, Proxmox ou contexto
         W->>Q: report failed
     else DNS ou Proxmox sem resposta, ou VM do job em clone
         W->>W: adia, sem report, o lease vence
@@ -178,6 +207,11 @@ sequenceDiagram
         W->>P: garante a VM ligada
         W->>V: grava /etc/o4p/job.json pelo guest agent
         W->>Q: report created
+    end
+    alt created
+        W->>Q: claim de novo, sem esperar
+    else failed, adiado ou fila vazia
+        W->>W: espera poll_interval_s
     end
 ```
 
