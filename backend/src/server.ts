@@ -40,6 +40,7 @@ function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
   const worker = new QueueWorker(profile, {
     queue: new HttpQueue(profile),
     vms: vmService,
+    clientTag: cfg.proxmox.clientTag,
     writeContext: (node, vmid, data) =>
       writeGuestContext(px, node, vmid, data, { timeoutMs: profile.vm.guest_agent_timeout_s * 1000 }),
     resolve: makeResolver(),

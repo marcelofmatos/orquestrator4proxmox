@@ -73,6 +73,8 @@ const schema = z.object({
       .transform((s) => new RegExp(s)),
     reserved_names: z.array(z.string()).default([]).transform((a) => a.map((s) => s.toLowerCase())),
     guest_agent_timeout_s: z.number().int().positive().default(300),
+    // clone completo de disco grande passa fácil dos 120 s da rota HTTP
+    clone_timeout_s: z.number().int().positive().default(900),
     unique_check: z.object({
       dns: z.array(z.object({ server: z.string().ip(), suffix: z.string().min(1) })).default([]),
       public_hosts: z.array(z.string()).default([]),

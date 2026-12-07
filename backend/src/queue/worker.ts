@@ -7,13 +7,17 @@ import type { GuestContext } from './guest-context.js';
 import { getPath, renderText, type Ctx } from './template.js';
 import { checkName, type NameCheck, type NameLookup, type ResolveFn } from './uniqueness.js';
 import { buildJobMarker } from './job-marker.js';
+import { parseTags } from '../vms/visibility.js';
 
 export interface WorkerDeps {
   queue: { claim(): Promise<ClaimResult | null>; report(event: ReportEvent, ctx: Ctx): Promise<void> };
   vms: NameLookup & {
-    create(input: CreateVmInput): Promise<{ vmid: number; node: string }>;
+    create(input: CreateVmInput, opts: { cloneTimeoutMs?: number }): Promise<{ vmid: number; node: string }>;
+    configureClone(node: string, vmid: number, input: CreateVmInput): Promise<void>;
     ensureRunning(vm: ClusterVm): Promise<void>;
   };
+  /** Tag de cliente do o4p: sem ela (ou sem vm.tag) a VM da retentativa não recebeu a configuração. */
+  clientTag: string;
   writeContext(node: string, vmid: number, data: GuestContext): Promise<void>;
   resolve: ResolveFn;
   log(entry: Record<string, unknown>): void;
@@ -89,17 +93,23 @@ export class QueueWorker {
       return 'deferred';
     }
 
+    const input: CreateVmInput = {
+      templateId: this.p.vm.template_id, name, plan, start: true,
+      extraTags: [this.p.vm.tag], description,
+    };
     let vm: { vmid: number; node: string };
     try {
       if (check.kind === 'retry') {
+        // clone que passou da espera ou processo que caiu antes da config: completa (SPEC R4a)
+        const tags = parseTags(check.vm.tags);
+        if (!tags.includes(this.d.clientTag) || !tags.includes(this.p.vm.tag)) {
+          await this.d.vms.configureClone(check.vm.node, check.vm.vmid, input);
+        }
         await this.d.vms.ensureRunning(check.vm);
         vm = { vmid: check.vm.vmid, node: check.vm.node };
       } else {
         await this.renewIfNeeded(job, ctx);
-        vm = await this.d.vms.create({
-          templateId: this.p.vm.template_id, name, plan, start: true,
-          extraTags: [this.p.vm.tag], description,
-        });
+        vm = await this.d.vms.create(input, { cloneTimeoutMs: this.p.vm.clone_timeout_s * 1000 });
       }
     } catch (e) {
       this.d.log({ event: 'proxmox_error', job: job.id, name, message: (e as Error).message });

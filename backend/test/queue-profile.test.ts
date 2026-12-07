@@ -26,6 +26,7 @@ describe('parseProfile', () => {
     expect(p.vm.name_pattern.test('acme')).toBe(true);
     expect(p.vm.name_pattern.test('Acme')).toBe(false);
     expect(p.vm.guest_agent_timeout_s).toBe(300);
+    expect(p.vm.clone_timeout_s).toBe(900);
   });
 
   it('empty_when aceita valor string em JSON', () => {

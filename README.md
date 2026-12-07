@@ -112,7 +112,9 @@ de YAML mostra só arquivo e linha).
   falha (timeout, SERVFAIL, REFUSED) **adia** o pedido, sem criar nada e sem reportar: o lease vence e o
   item volta.
 - **Idempotência:** a marca `<!-- o4p-job id=… -->` vai nas Notes **já no clone**. Mesmo job = retentativa
-  (não clona de novo). Se a VM do job ainda estiver bloqueada (clone em andamento), o pedido é adiado. Outro
+  (não clona de novo). Se a VM do job ainda estiver bloqueada (clone em andamento), o pedido é adiado. Se ela
+  existe mas não tem a tag de cliente ou `vm.tag` (o clone passou de `vm.clone_timeout_s` ou o processo caiu
+  antes da configuração), a retentativa aplica tags, plano, Notes e disco antes de ligá-la. Outro
   job com o mesmo nome = conflito. A marca tem limite de 8 KiB (acima disso, `invalid_job`).
 - **Contexto na VM:** `/etc/o4p/job.json` (0600, dentro de `/etc/o4p` com 0700), gravado pelo guest agent,
   para o Ansible confirmar à fila. O JSON tem limite de 60 KiB e não leva segredos.
@@ -151,6 +153,7 @@ Exemplo: [`docs/queue-profiles/neurama-hub.example.yaml`](docs/queue-profiles/ne
 | `vm.name_pattern` | `^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$` | Formato aceito (rótulo DNS de até 32 caracteres) |
 | `vm.reserved_names` | `[]` | Nomes proibidos |
 | `vm.guest_agent_timeout_s` | `300` | Espera máxima pelo guest agent antes de gravar o contexto |
+| `vm.clone_timeout_s` | `900` | Espera máxima pelo clone do template antes de configurar a VM |
 | `vm.unique_check.dns` | `[]` | Pares `{server, suffix}`: resolve `<nome>.<suffix>` naquele servidor |
 | `vm.unique_check.public_hosts` | `[]` | Templates de nomes públicos que não podem existir. Não usar sob DNS wildcard |
 | `guest_context` | `[]` | Caminhos de `attrs` copiados para `/etc/o4p/job.json` |
@@ -203,6 +206,9 @@ sequenceDiagram
     else nome livre ou retentativa do mesmo job
         opt nome livre
             W->>P: clone do template com Notes o4p-job
+        end
+        opt nome livre, ou retentativa com VM sem as tags
+            W->>P: tags, plano, Notes e disco
         end
         W->>P: garante a VM ligada
         W->>V: grava /etc/o4p/job.json pelo guest agent

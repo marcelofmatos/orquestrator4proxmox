@@ -22,7 +22,9 @@ function deps(over: Partial<WorkerDeps> = {}) {
       getDescription: vi.fn(async () => ''),
       create: vi.fn(async () => ({ vmid: 105, node: 'n1' })),
       ensureRunning: vi.fn(async () => {}),
+      configureClone: vi.fn(async () => {}),
     },
+    clientTag: 'cliente',
     writeContext: vi.fn(async () => {}),
     resolve: vi.fn(async () => false),
     log: (e) => { logs.push(e); },
@@ -43,7 +45,7 @@ describe('QueueWorker.process', () => {
     expect(d.vms.create).toHaveBeenCalledWith({
       templateId: 998, name: 'acme', plan: 'padrao', start: true, extraTags: ['fila'],
       description: buildJobMarker('job-1', { orderRef: 'ped-9' }),
-    });
+    }, { cloneTimeoutMs: 900_000 });
     expect(d.writeContext).toHaveBeenCalledWith('n1', 105, {
       id: 'job-1', client: 'acme', lease: { id: 'l-1', until: '2099-01-01T00:00:00Z' }, context: { orderRef: 'ped-9' },
     });
@@ -81,6 +83,59 @@ describe('QueueWorker.process', () => {
     expect(d.vms.create).not.toHaveBeenCalled();
     expect(d.writeContext).toHaveBeenCalledWith('n2', 120, expect.anything());
     expect(reports[0].ctx.vm).toEqual({ id: 120, node: 'n2', name: 'acme' });
+  });
+
+  it('retentativa de VM clonada sem a configuração (sem tag de cliente): configura antes de ligar (R4a)', async () => {
+    const vm = { vmid: 120, name: 'acme', node: 'n2', status: 'stopped', type: 'qemu', tags: 'fila' };
+    const { d } = deps();
+    d.vms.findByName = vi.fn(async () => [vm]);
+    d.vms.getDescription = vi.fn(async () => buildJobMarker('job-1'));
+    expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('created');
+    expect(d.vms.configureClone).toHaveBeenCalledWith('n2', 120, {
+      templateId: 998, name: 'acme', plan: 'padrao', start: true, extraTags: ['fila'],
+      description: buildJobMarker('job-1', { orderRef: 'ped-9' }),
+    });
+    const conf = (d.vms.configureClone as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0];
+    const ensure = (d.vms.ensureRunning as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0];
+    expect(conf).toBeLessThan(ensure);
+    expect(d.vms.create).not.toHaveBeenCalled();
+  });
+
+  it('retentativa de VM clonada sem a tag do perfil: configura também', async () => {
+    const vm = { vmid: 120, name: 'acme', node: 'n2', status: 'stopped', type: 'qemu', tags: 'cliente' };
+    const { d } = deps();
+    d.vms.findByName = vi.fn(async () => [vm]);
+    d.vms.getDescription = vi.fn(async () => buildJobMarker('job-1'));
+    await new QueueWorker(profile(), d).process({ job: job() });
+    expect(d.vms.configureClone).toHaveBeenCalledTimes(1);
+  });
+
+  it('retentativa de VM já configurada (tags completas): não reconfigura', async () => {
+    const vm = { vmid: 120, name: 'acme', node: 'n2', status: 'stopped', type: 'qemu', tags: 'cliente;fila' };
+    const { d } = deps();
+    d.vms.findByName = vi.fn(async () => [vm]);
+    d.vms.getDescription = vi.fn(async () => buildJobMarker('job-1'));
+    expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('created');
+    expect(d.vms.configureClone).not.toHaveBeenCalled();
+    expect(d.vms.ensureRunning).toHaveBeenCalledWith(vm);
+  });
+
+  it('retentativa: falha ao configurar = proxmox_failed sem ligar a VM', async () => {
+    const vm = { vmid: 120, name: 'acme', node: 'n2', status: 'stopped', type: 'qemu', tags: '' };
+    const { d, reports } = deps();
+    d.vms.findByName = vi.fn(async () => [vm]);
+    d.vms.getDescription = vi.fn(async () => buildJobMarker('job-1'));
+    d.vms.configureClone = vi.fn(async () => { throw new Error('config'); });
+    expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('failed');
+    expect(reports[0].ctx.error.code).toBe('proxmox_failed');
+    expect(d.vms.ensureRunning).not.toHaveBeenCalled();
+  });
+
+  it('clone_timeout_s do perfil chega ao create', async () => {
+    const { d } = deps();
+    const p = profile({ vm: { ...(rawProfile().vm as object), clone_timeout_s: 60 } });
+    await new QueueWorker(p, d).process({ job: job() });
+    expect(d.vms.create).toHaveBeenCalledWith(expect.anything(), { cloneTimeoutMs: 60_000 });
   });
 
   it('retentativa com a VM ainda travada (clone em andamento) adia sem report nem ensureRunning', async () => {
@@ -201,7 +256,7 @@ describe('QueueWorker.process', () => {
       const { d } = deps();
       const j = job({ attrs: claimResponse({ plano: 'estendido' }) });
       expect(await new QueueWorker(planoDoPedido(), d).process({ job: j })).toBe('created');
-      expect(d.vms.create).toHaveBeenCalledWith(expect.objectContaining({ plan: 'estendido' }));
+      expect(d.vms.create).toHaveBeenCalledWith(expect.objectContaining({ plan: 'estendido' }), expect.anything());
     });
 
     it.each([['premium'], [undefined]])('plano %s = invalid_plan sem tocar o Proxmox (T21)', async (plano) => {
@@ -247,7 +302,7 @@ describe('QueueWorker com HttpQueue real (genericidade e logs)', () => {
     const { d } = deps();
     d.queue = new HttpQueue(outro, f.fn);
     expect(await new QueueWorker(outro, d).tick()).toBe('created');
-    expect(d.vms.create).toHaveBeenCalledWith(expect.objectContaining({ templateId: 902, name: 'beta', extraTags: ['externo'] }));
+    expect(d.vms.create).toHaveBeenCalledWith(expect.objectContaining({ templateId: 902, name: 'beta', extraTags: ['externo'] }), expect.anything());
     expect(f.calls[1]).toEqual({ url: 'https://outra.fila/v2/itens/77/pronto', body: '{"maquina":"beta"}' });
   });
 

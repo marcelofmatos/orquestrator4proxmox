@@ -599,3 +599,62 @@ describe('VmService (apoio ao worker de fila)', () => {
     expect(payload).not.toHaveProperty('description');
   });
 });
+
+describe('VmService.configureClone (retentativa completa a configuração, SPEC R4a)', () => {
+  const tplNotes = '<!-- o4p-plans\npadrao=cores:4,memoryMB:8192,homeGB:80\nextendido=cores:8,memoryMB:16384,homeGB:180\n-->';
+  const vm120 = { vmid: 120, name: 'acme', status: 'stopped', node: 'n2', tags: '', template: 0, type: 'qemu' };
+  const clientFor = (vmScsi2: string) => fakeClient({
+    get: vi.fn(async (path: string) => {
+      if (path === '/cluster/resources?type=vm') return [...resources, vm120];
+      if (path === '/nodes/n1/qemu/998/config') return { scsi2: 'local-zfs:base-998-disk-2,size=80G', description: tplNotes };
+      if (path === '/nodes/n2/qemu/120/config') return { scsi2: vmScsi2, description: 'marca' };
+      return {};
+    }),
+  });
+  const input = { templateId: 998, name: 'acme', plan: 'extendido', start: true, extraTags: ['fila'], description: 'marca' };
+
+  it('aplica tags, plano e Notes e cresce o disco de dados até o tamanho do plano', async () => {
+    const client = clientFor('local-zfs:vm-120-disk-2,size=80G');
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.configureClone('n2', 120, input);
+    expect(client.put).toHaveBeenCalledWith('/nodes/n2/qemu/120/config',
+      { tags: 'cliente;fila', description: 'marca', cores: 8, sockets: 1, memory: 16384 });
+    expect(client.put).toHaveBeenCalledWith('/nodes/n2/qemu/120/resize', { disk: 'scsi2', size: '180G' });
+    expect(client.post).not.toHaveBeenCalled();
+  });
+
+  it('idempotente: disco já no tamanho do plano não é redimensionado de novo', async () => {
+    const client = clientFor('local-zfs:vm-120-disk-2,size=180G');
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.configureClone('n2', 120, input);
+    expect(client.put.mock.calls.some((c: any[]) => c[0] === '/nodes/n2/qemu/120/resize')).toBe(false);
+    expect(client.put).toHaveBeenCalledWith('/nodes/n2/qemu/120/config', expect.objectContaining({ tags: 'cliente;fila' }));
+  });
+
+  it('plano inexistente no template lança NotFound sem tocar a VM', async () => {
+    const client = clientFor('local-zfs:vm-120-disk-2,size=80G');
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await expect(svc.configureClone('n2', 120, { ...input, plan: 'gigante' })).rejects.toBeInstanceOf(NotFoundError);
+    expect(client.put).not.toHaveBeenCalled();
+  });
+});
+
+describe('VmService.create: espera do clone configurável', () => {
+  it('cloneTimeoutMs curto estoura enquanto a tarefa de clone ainda roda', async () => {
+    vi.useFakeTimers();
+    try {
+      const base = fakeClient();
+      const client = fakeClient({
+        get: vi.fn(async (path: string) => (path.includes('/tasks/') ? { status: 'running' } : base.get(path))),
+      });
+      const svc = new VmService(client as any, policy, 'local-zfs');
+      const p = svc.create({ templateId: 998, name: 'novo', start: false }, { cloneTimeoutMs: 1000 });
+      const check = expect(p).rejects.toThrow('timeout da tarefa');
+      await vi.advanceTimersByTimeAsync(3000);
+      await check;
+      expect(client.put).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
