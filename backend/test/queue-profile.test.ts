@@ -64,6 +64,10 @@ describe('parseProfile', () => {
 });
 
 describe('parseProfile — robustez', () => {
+  it('url inválida diz o formato sem ecoar o valor', () => {
+    const http = { ...(rawProfile().http as object), url: 'nao-url' };
+    expect(() => profile({ http })).toThrow(/http\.url: formato inválido \(url\)/);
+  });
   it('erro de validação não vaza segredo expandido', () => {
     const claim = { ...(rawProfile().claim as object), method: 'Bearer ${env:FILA_TOKEN}' };
     let msg = '';
@@ -85,6 +89,10 @@ describe('parseProfile — robustez', () => {
 });
 
 describe('loadProfile (SPEC T1/T2)', () => {
+  it('arquivo inexistente mostra ENOENT, não "YAML inválido"', () => {
+    expect(() => loadProfile('/nao/existe.yaml', env)).toThrow(/ENOENT/);
+    expect(() => loadProfile('/nao/existe.yaml', env)).not.toThrow(/YAML inválido/);
+  });
   it('YAML quebrado não vaza o texto da fonte', () => {
     const f = tmpFile('token: ghp_SEGREDOXYZ\n  : [quebrado\n');
     let msg = '';

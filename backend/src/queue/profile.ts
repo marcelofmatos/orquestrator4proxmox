@@ -98,6 +98,7 @@ function issueText(i: z.ZodIssue): string {
     case 'custom': return i.message;
     case 'invalid_type': return `esperado ${i.expected}`;
     case 'invalid_enum_value': return `valor inválido (esperado: ${i.options.join(', ')})`;
+    case 'invalid_string': return `formato inválido (${String(i.validation)})`;
     default: return i.code;
   }
 }
@@ -114,9 +115,10 @@ export function parseProfile(raw: unknown, env: Env): QueueProfile {
 /** null = worker desligado (sem arquivo ou enabled != true). Inválido + ligado = lança. */
 export function loadProfile(file: string | undefined, env: Env = process.env): QueueProfile | null {
   if (!file) return null;
+  const text = readFileSync(file, 'utf8');
   let raw: Record<string, unknown> | null;
   try {
-    raw = parse(readFileSync(file, 'utf8')) as Record<string, unknown> | null;
+    raw = parse(text) as Record<string, unknown> | null;
   } catch (e) {
     // o texto do erro do parser inclui a linha-fonte, que pode conter segredo colado
     const line = (e as { linePos?: Array<{ line: number }> }).linePos?.[0]?.line;
