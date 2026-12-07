@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { VmService } from '../src/vms/service.js';
-import { NotFoundError, AppError } from '../src/errors.js';
+import { NotFoundError, AppError, ProxmoxError } from '../src/errors.js';
 
 const policy = { clientTag: 'cliente', hiddenTags: ['mgmt', 'infra'] };
 const resources = [
@@ -517,5 +517,170 @@ describe('VmService.history', () => {
   it('barra VM não visível (gestão) com 404', async () => {
     const svc = new VmService(fakeClient() as any, policy, 'local-zfs');
     await expect(svc.history(100, { limit: 50, start: 0 })).rejects.toBeInstanceOf(NotFoundError);
+  });
+});
+
+describe('VmService (apoio ao worker de fila)', () => {
+  const extra = [
+    { vmid: 120, name: 'ACME', status: 'stopped', node: 'n2', tags: 'cliente', template: 0, type: 'qemu' },
+    { vmid: 950, name: 'beta', status: 'stopped', node: 'n3', tags: 'template;mgmt', template: 1, type: 'qemu' },
+  ];
+  const clientWith = () => fakeClient({
+    get: vi.fn(async (path: string) => {
+      if (path === '/cluster/resources?type=vm') return [...resources, ...extra];
+      if (path === '/nodes/n2/qemu/120/config') return { description: 'notas' };
+      if (path === '/nodes/n1/qemu/998/config') return { description: '' };
+      if (path === '/cluster/nextid') return '103';
+      if (path.includes('/tasks/')) return { status: 'stopped', exitstatus: 'OK' };
+      return {};
+    }),
+  });
+
+  it('findByName ignora maiúsculas e enxerga todos os nós, inclusive templates ocultos', async () => {
+    const svc = new VmService(clientWith() as any, policy, 'local-zfs');
+    expect((await svc.findByName('acme')).map((v) => v.vmid)).toEqual([120]);
+    expect((await svc.findByName('BETA')).map((v) => v.vmid)).toEqual([950]);
+    expect(await svc.findByName('nada')).toEqual([]);
+  });
+
+  it('getDescription lê as Notes no nó dono', async () => {
+    const svc = new VmService(clientWith() as any, policy, 'local-zfs');
+    expect(await svc.getDescription(extra[0] as any)).toBe('notas');
+  });
+
+  it('ensureRunning liga só se estiver parada', async () => {
+    const client = clientWith();
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.ensureRunning(extra[0] as any);
+    expect(client.post).toHaveBeenCalledWith('/nodes/n2/qemu/120/status/start');
+    client.post.mockClear();
+    await svc.ensureRunning({ ...extra[0], status: 'running' } as any);
+    expect(client.post).not.toHaveBeenCalled();
+  });
+
+  it('create aceita tags extras e Notes', async () => {
+    const client = clientWith();
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.create({ templateId: 998, name: 'acme2', extraTags: ['fila'], description: 'marca', start: false });
+    expect(client.put).toHaveBeenCalledWith('/nodes/n1/qemu/103/config',
+      expect.objectContaining({ tags: 'cliente;fila', description: 'marca' }));
+  });
+
+  it('create grava a description já no clone (VM nunca existe sem a marca do job)', async () => {
+    const client = clientWith();
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.create({ templateId: 998, name: 'acme2', description: 'marca', start: false });
+    expect(client.post).toHaveBeenCalledWith('/nodes/n1/qemu/998/clone',
+      { newid: 103, name: 'acme2', full: 1, storage: 'local-zfs', description: 'marca' });
+  });
+
+  it('create sem description mantém o corpo do clone como antes', async () => {
+    const client = clientWith();
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.create({ templateId: 998, name: 'acme3', start: false });
+    expect(client.post).toHaveBeenCalledWith('/nodes/n1/qemu/998/clone',
+      { newid: 103, name: 'acme3', full: 1, storage: 'local-zfs' });
+  });
+
+  it('getDescription devolve undefined quando a Notes não é string', async () => {
+    const client = fakeClient({
+      get: vi.fn(async (path: string) => (path === '/nodes/n2/qemu/120/config' ? { description: 123 } : {})),
+    });
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    expect(await svc.getDescription(extra[0] as any)).toBeUndefined();
+  });
+
+  it('create sem description não envia a propriedade e extraTags vazio mantém só a tag de cliente', async () => {
+    const client = clientWith();
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.create({ templateId: 998, name: 'acme3', extraTags: [], start: false });
+    const payload = (client.put.mock.calls as any[]).find((c) => c[0] === '/nodes/n1/qemu/103/config')![1];
+    expect(payload.tags).toBe('cliente');
+    expect(payload).not.toHaveProperty('description');
+  });
+});
+
+describe('VmService.configureClone (retentativa completa a configuração, SPEC R4a)', () => {
+  const tplNotes = '<!-- o4p-plans\npadrao=cores:4,memoryMB:8192,homeGB:80\nextendido=cores:8,memoryMB:16384,homeGB:180\n-->';
+  const vm120 = { vmid: 120, name: 'acme', status: 'stopped', node: 'n2', tags: '', template: 0, type: 'qemu' };
+  const clientFor = (vmScsi2: string) => fakeClient({
+    get: vi.fn(async (path: string) => {
+      if (path === '/cluster/resources?type=vm') return [...resources, vm120];
+      if (path === '/nodes/n1/qemu/998/config') return { scsi2: 'local-zfs:base-998-disk-2,size=80G', description: tplNotes };
+      if (path === '/nodes/n2/qemu/120/config') return { scsi2: vmScsi2, description: 'marca' };
+      return {};
+    }),
+  });
+  const input = { templateId: 998, name: 'acme', plan: 'extendido', start: true, extraTags: ['fila'], description: 'marca' };
+
+  it('aplica tags, plano e Notes e cresce o disco de dados até o tamanho do plano', async () => {
+    const client = clientFor('local-zfs:vm-120-disk-2,size=80G');
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.configureClone('n2', 120, input);
+    expect(client.put).toHaveBeenCalledWith('/nodes/n2/qemu/120/config',
+      { tags: 'cliente;fila', description: 'marca', cores: 8, sockets: 1, memory: 16384 });
+    expect(client.put).toHaveBeenCalledWith('/nodes/n2/qemu/120/resize', { disk: 'scsi2', size: '180G' });
+    expect(client.post).not.toHaveBeenCalled();
+  });
+
+  it('idempotente: disco já no tamanho do plano não é redimensionado de novo', async () => {
+    const client = clientFor('local-zfs:vm-120-disk-2,size=180G');
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.configureClone('n2', 120, input);
+    expect(client.put.mock.calls.some((c: any[]) => c[0] === '/nodes/n2/qemu/120/resize')).toBe(false);
+    expect(client.put).toHaveBeenCalledWith('/nodes/n2/qemu/120/config', expect.objectContaining({ tags: 'cliente;fila' }));
+  });
+
+  it('plano inexistente no template lança NotFound sem tocar a VM', async () => {
+    const client = clientFor('local-zfs:vm-120-disk-2,size=80G');
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await expect(svc.configureClone('n2', 120, { ...input, plan: 'gigante' })).rejects.toBeInstanceOf(NotFoundError);
+    expect(client.put).not.toHaveBeenCalled();
+  });
+});
+
+describe('VmService.create: espera do clone configurável', () => {
+  it('cloneTimeoutMs curto estoura enquanto a tarefa de clone ainda roda', async () => {
+    vi.useFakeTimers();
+    try {
+      const base = fakeClient();
+      const client = fakeClient({
+        get: vi.fn(async (path: string) => (path.includes('/tasks/') ? { status: 'running' } : base.get(path))),
+      });
+      const svc = new VmService(client as any, policy, 'local-zfs');
+      const p = svc.create({ templateId: 998, name: 'novo', start: false }, { cloneTimeoutMs: 1000 });
+      const check = expect(p).rejects.toThrow('timeout da tarefa');
+      await vi.advanceTimersByTimeAsync(3000);
+      await check;
+      expect(client.put).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('VmService.templatePlans (preflight do worker)', () => {
+  it('lê os planos do template ofertável', async () => {
+    const svc = new VmService(fakeClient() as any, policy, 'local-zfs');
+    expect(Object.keys((await svc.templatePlans(998))!)).toEqual(['padrao', 'extendido']);
+  });
+
+  it('template ausente, oculto ou VM comum = null', async () => {
+    const svc = new VmService(fakeClient() as any, policy, 'local-zfs');
+    expect(await svc.templatePlans(5)).toBeNull();
+    expect(await svc.templatePlans(997)).toBeNull();
+    expect(await svc.templatePlans(101)).toBeNull();
+  });
+
+  it('falha ao ler a config do template propaga (não vira "sem planos")', async () => {
+    const base = fakeClient();
+    const client = fakeClient({
+      get: vi.fn(async (path: string) => {
+        if (path === '/nodes/n1/qemu/998/config') throw new ProxmoxError('erro proxmox 500');
+        return base.get(path);
+      }),
+    });
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await expect(svc.templatePlans(998)).rejects.toBeInstanceOf(ProxmoxError);
   });
 });

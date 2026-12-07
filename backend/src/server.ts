@@ -7,8 +7,19 @@ import { ProxmoxClient } from './proxmox/client.js';
 import { VmService } from './vms/service.js';
 import { authenticate as ldapAuthenticate, defaultDeps } from './auth/ldap.js';
 import { registerConsoleRoutes } from './routes/console.js';
+import { loadProfile } from './queue/profile.js';
+import { HttpQueue } from './queue/http-queue.js';
+import { QueueWorker } from './queue/worker.js';
+import { makeResolver } from './queue/uniqueness.js';
+import { writeGuestContext } from './queue/guest-context.js';
+import { checkProfileConfig, startWhenReady } from './queue/preflight.js';
 
 const cfg = loadConfig();
+// perfil inválido com enabled: true derruba o boot (SPEC T2): fila parada em silêncio é pior
+const queueProfile = loadProfile(cfg.queueProfileFile);
+if (cfg.queueProfileFile && !queueProfile) {
+  console.log(`worker de fila desligado: ${cfg.queueProfileFile} sem enabled: true`);
+}
 const px = new ProxmoxClient(cfg.proxmox);
 const vmService = new VmService(px, { clientTag: cfg.proxmox.clientTag, hiddenTags: cfg.proxmox.hiddenTags }, cfg.proxmox.targetStorage);
 const ldapDeps = defaultDeps(cfg.ldap);
@@ -29,6 +40,51 @@ app.setNotFoundHandler((req, reply) => {
   return reply.sendFile('index.html', frontendDir);
 });
 
+function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
+  try {
+    checkProfileConfig(profile, cfg.proxmox.hiddenTags);
+  } catch (e) {
+    // mesmo fail-fast do perfil inválido: erro de configuração, sem depender do Proxmox
+    console.error(`worker de fila não iniciado: ${(e as Error).message}`);
+    process.exit(1);
+  }
+  let worker: QueueWorker | undefined;
+  // Proxmox fora na partida não derruba o painel: o worker espera em segundo plano
+  const waiting = new AbortController();
+  const ready = startWhenReady(profile, vmService, {
+    signal: waiting.signal,
+    log: (level, msg) => (level === 'error' ? console.error(msg) : console.log(msg)),
+    start: () => {
+      worker = new QueueWorker(profile, {
+        queue: new HttpQueue(profile),
+        vms: vmService,
+        writeContext: (node, vmid, data) =>
+          writeGuestContext(px, node, vmid, data, { timeoutMs: profile.vm.guest_agent_timeout_s * 1000 }),
+        resolve: makeResolver(),
+        log: (entry) => console.log(JSON.stringify({ ts: new Date().toISOString(), component: 'queue-worker', ...entry })),
+      });
+      worker.start();
+      console.log(`worker de fila ativo: template ${profile.vm.template_id}, intervalo ${profile.poll_interval_s}s`);
+    },
+  });
+  let closing = false;
+  const shutdown = async () => {
+    if (closing) return;
+    closing = true;
+    waiting.abort();
+    await ready;
+    await worker?.stop();
+    await app.close();
+    process.exit(0);
+  };
+  const onSignal = () => { shutdown().catch((e) => { console.error(e); process.exit(1); }); };
+  process.once('SIGTERM', onSignal);
+  process.once('SIGINT', onSignal);
+}
+
 app.listen({ host: '0.0.0.0', port: cfg.port })
-  .then(() => console.log(`orquestrator4proxmox v${process.env.APP_VERSION ?? 'dev'} escutando em :${cfg.port}`))
+  .then(() => {
+    console.log(`orquestrator4proxmox v${process.env.APP_VERSION ?? 'dev'} escutando em :${cfg.port}`);
+    if (queueProfile) startQueueWorker(queueProfile);
+  })
   .catch((e) => { console.error(e); process.exit(1); });

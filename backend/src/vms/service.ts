@@ -17,6 +17,10 @@ export interface CreateVmInput {
   cores?: number; memoryMB?: number; diskGB?: number;
   net?: { mode: 'dhcp' } | { mode: 'static'; ip: string; gateway?: string };
   ciuser?: string; cipassword?: string; sshkey?: string; start?: boolean;
+  /** Tags somadas à tag de cliente (ex.: origem "fila"). */
+  extraTags?: string[];
+  /** Notes da VM (substitui a herdada do template). */
+  description?: string;
 }
 
 export interface VmDisk {
@@ -116,6 +120,21 @@ export class VmService {
     return this.px.del<string>(`/nodes/${vm.node}/qemu/${vmid}`);
   }
 
+  /** Todas as VMs/templates do cluster com esse nome, sem filtro de visibilidade (unicidade, SPEC R4a). */
+  async findByName(name: string): Promise<ClusterVm[]> {
+    const wanted = name.toLowerCase();
+    return (await this.resources()).filter((v) => (v.name ?? '').toLowerCase() === wanted);
+  }
+
+  async getDescription(vm: ClusterVm): Promise<string | undefined> {
+    const cfg = await this.px.get<Record<string, unknown>>(`/nodes/${vm.node}/qemu/${vm.vmid}/config`);
+    return typeof cfg.description === 'string' ? cfg.description : undefined;
+  }
+
+  async ensureRunning(vm: ClusterVm): Promise<void> {
+    if (vm.status !== 'running') await this.px.post(`/nodes/${vm.node}/qemu/${vm.vmid}/status/start`);
+  }
+
   private async waitTask(node: string, upid: string, timeoutMs = 120_000) {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -129,16 +148,16 @@ export class VmService {
     }
   }
 
-  async create(input: CreateVmInput): Promise<{ vmid: number; node: string }> {
+  /** Template ofertável + dimensionamento (plano e campos avulsos); valida antes de tocar a VM. */
+  private async resolveSizing(input: CreateVmInput) {
     const tpl = (await this.resources()).find((v) => v.vmid === input.templateId);
     // mesma fronteira da listagem: template oculto (mgmt/infra) não pode ser clonado
     if (!tpl || !this.isOfferableTemplate(tpl)) throw new NotFoundError('template não encontrado');
-    const node = tpl.node;
 
     // config do template = fonte dos PLANOS (bloco no Notes) e do tamanho-base do
     // disco de dados. Sem banco: o estado dos planos vive no próprio Proxmox.
     const tplCfg = await this.px.get<Record<string, unknown>>(
-      `/nodes/${node}/qemu/${input.templateId}/config`);
+      `/nodes/${tpl.node}/qemu/${input.templateId}/config`);
     const plans = parsePlans(typeof tplCfg.description === 'string' ? tplCfg.description : '');
     let plan: Plan | undefined;
     if (input.plan) {
@@ -146,17 +165,24 @@ export class VmService {
       if (!plan) throw new NotFoundError(`plano '${input.plan}' não definido no template`);
     }
     // campos avulsos (uso avançado) sobrepõem o plano; senão o plano manda.
-    const cores = input.cores ?? plan?.cores;
-    const memoryMB = input.memoryMB ?? plan?.memoryMB;
-    const homeGB = input.diskGB ?? plan?.homeGB;
+    return {
+      tplNode: tpl.node,
+      cores: input.cores ?? plan?.cores,
+      memoryMB: input.memoryMB ?? plan?.memoryMB,
+      homeGB: input.diskGB ?? plan?.homeGB,
+      baseGB: this.diskSizeGB(tplCfg, this.dataDisk) ?? 0,
+    };
+  }
 
-    const newid = parseInt(await this.px.get<string>('/cluster/nextid'), 10);
-    const upid = await this.px.post<string>(`/nodes/${node}/qemu/${input.templateId}/clone`, {
-      newid, name: input.name, full: 1, storage: this.targetStorage,
-    });
-    await this.waitTask(node, upid);
-
-    const cfg: Record<string, string | number> = { tags: this.policy.clientTag };
+  /** Tags, plano, Notes e disco de dados de uma VM já clonada. Idempotente (retentativa, SPEC R4a). */
+  private async applyConfig(
+    node: string, vmid: number, input: CreateVmInput, sizing: Awaited<ReturnType<VmService['resolveSizing']>>,
+  ): Promise<void> {
+    const { cores, memoryMB, homeGB } = sizing;
+    const cfg: Record<string, string | number> = {
+      tags: [this.policy.clientTag, ...(input.extraTags ?? [])].join(';'),
+    };
+    if (input.description !== undefined) cfg.description = input.description;
     // vCPU = total. Fixa sockets=1 para que "cores" seja o total de vCPU
     // (senão herda sockets do template, ex.: 2 → o valor informado dobra).
     if (cores) { cfg.cores = cores; cfg.sockets = 1; }
@@ -169,18 +195,39 @@ export class VmService {
         ? 'ip=dhcp'
         : `ip=${input.net.ip}${input.net.gateway ? `,gw=${input.net.gateway}` : ''}`;
     }
-    await this.px.put(`/nodes/${node}/qemu/${newid}/config`, cfg);
+    await this.px.put(`/nodes/${node}/qemu/${vmid}/config`, cfg);
 
     // cresce o disco de dados (/home = scsi2) para o tamanho do plano. O Proxmox
     // só cresce; redimensiona apenas quando o alvo é maior que o base do template
-    // (ex.: plano "padrao" = tamanho-base → nada a fazer).
-    if (homeGB) {
-      const base = this.diskSizeGB(tplCfg, this.dataDisk) ?? 0;
-      if (homeGB > base) {
-        await this.px.put(`/nodes/${node}/qemu/${newid}/resize`,
-          { disk: this.dataDisk, size: `${homeGB}G` });
+    // (ex.: plano "padrao" = tamanho-base → nada a fazer) e que o disco atual
+    // (retentativa: já redimensionado → nada a fazer).
+    if (homeGB && homeGB > sizing.baseGB) {
+      const vmCfg = await this.px.get<Record<string, unknown>>(`/nodes/${node}/qemu/${vmid}/config`);
+      const current = this.diskSizeGB(vmCfg, this.dataDisk) ?? sizing.baseGB;
+      if (homeGB > current) {
+        await this.px.put(`/nodes/${node}/qemu/${vmid}/resize`, { disk: this.dataDisk, size: `${homeGB}G` });
       }
     }
+  }
+
+  /** Configura uma VM clonada cuja configuração pode não ter sido aplicada (clone longo, processo caiu). */
+  async configureClone(node: string, vmid: number, input: CreateVmInput): Promise<void> {
+    await this.applyConfig(node, vmid, input, await this.resolveSizing(input));
+  }
+
+  async create(input: CreateVmInput, opts: { cloneTimeoutMs?: number } = {}): Promise<{ vmid: number; node: string }> {
+    const sizing = await this.resolveSizing(input);
+    const node = sizing.tplNode;
+
+    const newid = parseInt(await this.px.get<string>('/cluster/nextid'), 10);
+    const upid = await this.px.post<string>(`/nodes/${node}/qemu/${input.templateId}/clone`, {
+      newid, name: input.name, full: 1, storage: this.targetStorage,
+      // a marca do job precisa existir desde o clone: retentativa reconhece a VM mesmo se o processo cair
+      ...(input.description !== undefined ? { description: input.description } : {}),
+    });
+    await this.waitTask(node, upid, opts.cloneTimeoutMs);
+
+    await this.applyConfig(node, newid, input, sizing);
     if (input.start) await this.px.post(`/nodes/${node}/qemu/${newid}/status/start`);
     return { vmid: newid, node };
   }
@@ -188,6 +235,17 @@ export class VmService {
   /** Um template é ofertável se não carrega nenhuma tag oculta (mgmt/infra). */
   private isOfferableTemplate(vm: ClusterVm): boolean {
     return vm.template === 1 && !parseTags(vm.tags).some((t) => this.policy.hiddenTags.includes(t));
+  }
+
+  /**
+   * Planos de um template ofertável; null se ausente ou não ofertável. Erro ao ler a config
+   * propaga (diferente de listTemplates): quem chama distingue Proxmox instável de plano ausente.
+   */
+  async templatePlans(templateId: number): Promise<Record<string, Plan> | null> {
+    const tpl = (await this.resources()).find((v) => v.vmid === templateId);
+    if (!tpl || !this.isOfferableTemplate(tpl)) return null;
+    const cfg = await this.px.get<Record<string, unknown>>(`/nodes/${tpl.node}/qemu/${templateId}/config`);
+    return parsePlans(typeof cfg.description === 'string' ? cfg.description : '');
   }
 
   async listTemplates() {

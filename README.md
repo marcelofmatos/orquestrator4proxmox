@@ -89,8 +89,147 @@ sequenceDiagram
 | `JWT_SECRET` | sim | — | Segredo dos tokens de sessão (`openssl rand -hex 32`) |
 | `SESSION_TTL` | não | `8h` | Duração da sessão |
 | `PORT` | não | `8080` | Porta interna do container |
+| `QUEUE_PROFILE_FILE` | não | — | Caminho do perfil YAML do worker de fila (sem ele o worker não inicia) |
 
 Veja [`backend/.env.example`](backend/.env.example).
+
+## Worker de fila (opcional)
+
+Consome uma fila HTTP externa e cria uma VM por pedido. É genérico: rotas, cabeçalhos, corpos e nomes de
+campo ficam num **perfil YAML** (`QUEUE_PROFILE_FILE`). Sem perfil, ou com `enabled: false`, o painel funciona
+como antes. Perfil inválido com `enabled: true` impede o boot (os erros de perfil nunca ecoam valores, e erro
+de YAML mostra só arquivo e linha).
+
+- **Polling:** `claim` a cada `poll_interval_s`, um pedido por vez, backoff exponencial em erro. Depois de
+  `created` o worker drena a fila sem esperar. Depois de `failed` espera `poll_interval_s`, para uma fila
+  envenenada não girar quente.
+- **Configuração da VM:** template e tag vêm só do perfil. O plano é fixo no perfil **ou** vem do pedido
+  (`{{…}}`), sempre limitado a `vm.allowed_plans` (o plano fixo também é limitado pela lista, quando ela
+  existe). O nome vem do pedido (`vm.name`), validado por `name_pattern` e `reserved_names`.
+- **Nome nunca de outra máquina:** checa VMs e templates do cluster inteiro, os pares `{server, suffix}` de
+  `unique_check.dns` e os `public_hosts`. No DNS, NXDOMAIN e NOERROR sem registro A/AAAA (negação compacta,
+  como no Cloudflare) significam nome livre. Registro A/AAAA é conflito (`name_conflict`). Qualquer outra
+  falha (timeout, SERVFAIL, REFUSED) **adia** o pedido, sem criar nada e sem reportar: o lease vence e o
+  item volta. Erro transitório do Proxmox ao checar o nome também adia, mas erro do Proxmox durante a
+  criação (clone, configuração, ligar a VM) reporta `failed` com `proxmox_failed`.
+- **Idempotência:** a marca `<!-- o4p-job id=… -->` vai nas Notes **já no clone**. Mesmo job = retentativa
+  (não clona de novo). Se a VM do job ainda estiver bloqueada (clone em andamento), o pedido é adiado. Se ela
+  existe, a retentativa sempre reaplica tags, plano, Notes e disco antes de ligá-la (o clone pode ter passado
+  de `vm.clone_timeout_s` ou o processo pode ter caído antes ou no meio da configuração). Reaplicar é inofensivo:
+  o disco só cresce quando está menor que o plano. Outro
+  job com o mesmo nome = conflito. A marca tem limite de 8 KiB (acima disso, `invalid_job`).
+- **Contexto na VM:** `/etc/o4p/job.json` (0600, dentro de `/etc/o4p` com 0700), gravado pelo guest agent,
+  para o Ansible confirmar à fila. O JSON tem limite de 60 KiB e não leva segredos. O `lease.until` gravado é
+  o do momento do claim (uma renovação depois não o atualiza). Só valores escalares de `guest_context` entram,
+  e dois caminhos com o mesmo último segmento (a chave no JSON) invalidam o perfil.
+- **Logs:** JSON por etapa (`component: queue-worker`), sem segredos. Pedidos adiados aparecem como
+  `job_deferred`.
+- **Rede:** o container precisa alcançar os DNS de `unique_check.dns`.
+- **Wildcard:** não use `public_hosts` sob um domínio com DNS wildcard (ex.: `*.marcelomatos.dev` tem um CNAME
+  wildcard), porque todo nome resolveria e daria conflito.
+- **Fail-fast:** `QUEUE_PROFILE_FILE` apontando para um arquivo inexistente aborta o boot, assim como `vm.tag`
+  igual a uma tag oculta. Perfil com `enabled` diferente de `true` só registra uma linha dizendo que o worker
+  está desligado.
+- **Checagem no Proxmox antes de iniciar:** o worker confere que `vm.template_id` é um template ofertável e que
+  o plano fixo existe nele (com plano vindo do pedido, cada item de `vm.allowed_plans`). Com o Proxmox fora
+  (inclusive falha ao ler a config do template), o painel sobe normalmente e o worker loga `worker de fila
+  aguardando Proxmox: …` e tenta de novo com o backoff (`poll_interval_s` dobrando até `backoff_max_s`). Se o
+  Proxmox responde e a checagem falha, o worker loga o erro uma vez e não inicia (o painel segue no ar);
+  corrija o perfil e reinicie.
+- **Desligamento:** em `SIGTERM`/`SIGINT` o worker termina o job em andamento (nunca corta um clone) e só
+  então o servidor fecha.
+
+Exemplo: [`docs/queue-profiles/neurama-hub.example.yaml`](docs/queue-profiles/neurama-hub.example.yaml)
+(segredos só como `${env:QUEUE_URL}` e `${env:QUEUE_TOKEN}`).
+
+### Chaves do perfil
+
+| Chave | Default | Descrição |
+|---|---|---|
+| `enabled` | `false` | Liga o worker |
+| `poll_interval_s` | `30` | Intervalo entre perguntas à fila |
+| `backoff_max_s` | `600` | Teto do backoff em caso de erro |
+| `http.url` | — | Endpoint da fila |
+| `http.headers` | `{}` | Cabeçalhos de todas as requisições (autenticação, via `${env:NOME}`) |
+| `http.timeout_s` | `30` | Timeout por requisição |
+| `claim.method` / `claim.body` | `POST` / — | Requisição que pede e reserva um item |
+| `claim.empty_when` | — | `caminho == valor`: quando verdadeiro, a fila está vazia |
+| `claim.map` | — | `campo do Job: caminho na resposta`. `id` e `client` são obrigatórios |
+| `claim.accept_when` | — | `caminho: valor` (todos precisam bater). Item que não bate é recusado (`not_accepted`) |
+| `report.created` / `report.failed` / `report.renew` | — | Requisições opcionais, com `method`, `body` (templates `{{…}}`) e `url` (default `http.url`) |
+| `vm.template_id` | — | Template a clonar |
+| `vm.plan` | — | Plano do template: fixo (`padrao`) ou do pedido (`"{{job.attrs.result.plan}}"`) |
+| `vm.allowed_plans` | `[]` | Planos aceitos. Obrigatório quando `vm.plan` tem `{{…}}`. Se preenchido, vale também para o plano fixo |
+| `vm.tag` | `fila` | Tag extra na VM, somada à tag de cliente do o4p |
+| `vm.name` | `{{job.client}}` | Template do nome da VM |
+| `vm.name_pattern` | `^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$` | Formato aceito (rótulo DNS de até 32 caracteres) |
+| `vm.reserved_names` | `[]` | Nomes proibidos |
+| `vm.guest_agent_timeout_s` | `300` | Espera máxima pelo guest agent antes de gravar o contexto |
+| `vm.clone_timeout_s` | `900` | Espera máxima pelo clone do template antes de configurar a VM |
+| `vm.unique_check.dns` | `[]` | Pares `{server, suffix}`: resolve `<nome>.<suffix>` naquele servidor |
+| `vm.unique_check.public_hosts` | `[]` | Templates de nomes públicos que não podem existir. Não usar sob DNS wildcard |
+| `guest_context` | `[]` | Caminhos de `attrs` copiados para `/etc/o4p/job.json` |
+
+### Arquitetura do worker
+
+```mermaid
+flowchart LR
+    Q["Fila HTTP externa<br/>claim · report"]
+    subgraph app ["Container orquestrator4proxmox"]
+        prof["Perfil YAML<br/>QUEUE_PROFILE_FILE"]
+        w["Worker de fila<br/>polling"]
+        uniq["Checagem de unicidade"]
+        vs["VmService / ProxmoxClient"]
+        prof --> w
+        w --> uniq
+        w --> vs
+    end
+    dns["DNS internos e publico"]
+    pve["API Proxmox"]
+    vm["VM nova<br/>/etc/o4p/job.json"]
+
+    w -->|"HTTPS + token"| Q
+    uniq -->|"DNS"| dns
+    vs -->|"HTTPS API token"| pve
+    vs -->|"guest agent"| vm
+```
+
+### Fluxo do worker
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant W as Worker
+    participant Q as Fila HTTP
+    participant D as DNS
+    participant P as Proxmox
+    participant V as VM
+    loop a cada poll_interval_s
+        W->>Q: claim
+        Q-->>W: pedido ou fila vazia
+    end
+    W->>W: map, accept_when e valida o nome
+    W->>P: busca o nome no cluster
+    W->>D: resolve o nome nos sufixos e hosts publicos
+    alt falha de validacao, conflito, Proxmox ou contexto
+        W->>Q: report failed
+    else DNS ou Proxmox sem resposta, ou VM do job em clone
+        W->>W: adia, sem report, o lease vence
+    else nome livre ou retentativa do mesmo job
+        opt nome livre
+            W->>P: clone do template com Notes o4p-job
+        end
+        W->>P: tags, plano, Notes e disco
+        W->>P: garante a VM ligada
+        W->>V: grava /etc/o4p/job.json pelo guest agent
+        W->>Q: report created
+    end
+    alt created
+        W->>Q: claim de novo, sem esperar
+    else failed, adiado ou fila vazia
+        W->>W: espera poll_interval_s
+    end
+```
 
 ## Uso (Docker)
 

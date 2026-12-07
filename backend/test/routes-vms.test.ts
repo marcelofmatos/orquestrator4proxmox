@@ -73,6 +73,17 @@ describe('rotas de VM', () => {
     expect(r.json().vmid).toBe(103);
     await app.close();
   });
+  it('POST /api/vms não repassa extraTags nem description (exclusivos do worker)', async () => {
+    const svc = fakeVmService();
+    const app = buildApp(cfg(), { authenticate: vi.fn() as any, vmService: svc as any });
+    const r = await app.inject({ method: 'POST', url: '/api/vms', cookies: authCookie(),
+      payload: { templateId: 998, name: 'novo', start: false, extraTags: ['mgmt'], description: '<!-- o4p-job id=x -->' } });
+    expect(r.statusCode).toBe(201);
+    const arg = (svc.create.mock.calls as any[])[0][0];
+    expect(arg).not.toHaveProperty('extraTags');
+    expect(arg).not.toHaveProperty('description');
+    await app.close();
+  });
   it('rejeita nome não-DNS (maiúscula, espaço ou hífen nas pontas) com 400', async () => {
     const svc = fakeVmService();
     const app = buildApp(cfg(), { authenticate: vi.fn() as any, vmService: svc as any });
