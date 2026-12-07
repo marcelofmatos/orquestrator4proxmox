@@ -58,3 +58,22 @@ describe('ProxmoxClient', () => {
     expect(surl).toBe('https://pve:8006/api2/json/nodes/n1/qemu/106/agent/exec-status?pid=7');
   });
 });
+
+describe('ProxmoxClient agent', () => {
+  const agentCfg = { url: 'https://pve:8006', tokenId: 't', tokenSecret: 's', tlsInsecure: false };
+  it('agentFileWrite envia file e content no endpoint do agent', async () => {
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ data: null }), { status: 200 }));
+    await new ProxmoxClient(agentCfg, fetchFn as any).agentFileWrite('n1', 105, '/etc/o4p/job.json', '{"a":1}');
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://pve:8006/api2/json/nodes/n1/qemu/105/agent/file-write');
+    expect(init.method).toBe('POST');
+    const body = new URLSearchParams(init.body as string);
+    expect(body.get('file')).toBe('/etc/o4p/job.json');
+    expect(body.get('content')).toBe('{"a":1}');
+  });
+  it('agentPing chama o endpoint de ping', async () => {
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ data: null }), { status: 200 }));
+    await new ProxmoxClient(agentCfg, fetchFn as any).agentPing('n1', 105);
+    expect((fetchFn.mock.calls[0] as unknown as [string])[0]).toBe('https://pve:8006/api2/json/nodes/n1/qemu/105/agent/ping');
+  });
+});

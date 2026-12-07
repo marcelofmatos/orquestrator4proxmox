@@ -66,4 +66,14 @@ export class ProxmoxClient {
   agentExecStatus(node: string, vmid: number, pid: number): Promise<AgentExecStatus> {
     return this.get(`/nodes/${node}/qemu/${vmid}/agent/exec-status?pid=${pid}`);
   }
+
+  /** Responde quando o qemu-guest-agent está de pé (lança enquanto não está). */
+  agentPing(node: string, vmid: number): Promise<unknown> {
+    return this.post(`/nodes/${node}/qemu/${vmid}/agent/ping`);
+  }
+
+  /** Grava um arquivo no guest pela API do agent (sem shell). */
+  agentFileWrite(node: string, vmid: number, file: string, content: string): Promise<unknown> {
+    return this.post(`/nodes/${node}/qemu/${vmid}/agent/file-write`, { file, content });
+  }
 }

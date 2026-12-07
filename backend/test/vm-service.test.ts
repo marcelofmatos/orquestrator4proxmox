@@ -519,3 +519,50 @@ describe('VmService.history', () => {
     await expect(svc.history(100, { limit: 50, start: 0 })).rejects.toBeInstanceOf(NotFoundError);
   });
 });
+
+describe('VmService (apoio ao worker de fila)', () => {
+  const extra = [
+    { vmid: 120, name: 'ACME', status: 'stopped', node: 'n2', tags: 'cliente', template: 0, type: 'qemu' },
+    { vmid: 950, name: 'beta', status: 'stopped', node: 'n3', tags: 'template;mgmt', template: 1, type: 'qemu' },
+  ];
+  const clientWith = () => fakeClient({
+    get: vi.fn(async (path: string) => {
+      if (path === '/cluster/resources?type=vm') return [...resources, ...extra];
+      if (path === '/nodes/n2/qemu/120/config') return { description: 'notas' };
+      if (path === '/nodes/n1/qemu/998/config') return { description: '' };
+      if (path === '/cluster/nextid') return '103';
+      if (path.includes('/tasks/')) return { status: 'stopped', exitstatus: 'OK' };
+      return {};
+    }),
+  });
+
+  it('findByName ignora maiúsculas e enxerga todos os nós, inclusive templates ocultos', async () => {
+    const svc = new VmService(clientWith() as any, policy, 'local-zfs');
+    expect((await svc.findByName('acme')).map((v) => v.vmid)).toEqual([120]);
+    expect((await svc.findByName('BETA')).map((v) => v.vmid)).toEqual([950]);
+    expect(await svc.findByName('nada')).toEqual([]);
+  });
+
+  it('getDescription lê as Notes no nó dono', async () => {
+    const svc = new VmService(clientWith() as any, policy, 'local-zfs');
+    expect(await svc.getDescription(extra[0] as any)).toBe('notas');
+  });
+
+  it('ensureRunning liga só se estiver parada', async () => {
+    const client = clientWith();
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.ensureRunning(extra[0] as any);
+    expect(client.post).toHaveBeenCalledWith('/nodes/n2/qemu/120/status/start');
+    client.post.mockClear();
+    await svc.ensureRunning({ ...extra[0], status: 'running' } as any);
+    expect(client.post).not.toHaveBeenCalled();
+  });
+
+  it('create aceita tags extras e Notes', async () => {
+    const client = clientWith();
+    const svc = new VmService(client as any, policy, 'local-zfs');
+    await svc.create({ templateId: 998, name: 'acme2', extraTags: ['fila'], description: 'marca', start: false });
+    expect(client.put).toHaveBeenCalledWith('/nodes/n1/qemu/103/config',
+      expect.objectContaining({ tags: 'cliente;fila', description: 'marca' }));
+  });
+});

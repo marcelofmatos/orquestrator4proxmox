@@ -17,6 +17,10 @@ export interface CreateVmInput {
   cores?: number; memoryMB?: number; diskGB?: number;
   net?: { mode: 'dhcp' } | { mode: 'static'; ip: string; gateway?: string };
   ciuser?: string; cipassword?: string; sshkey?: string; start?: boolean;
+  /** Tags somadas à tag de cliente (ex.: origem "fila"). */
+  extraTags?: string[];
+  /** Notes da VM (substitui a herdada do template). */
+  description?: string;
 }
 
 export interface VmDisk {
@@ -116,6 +120,21 @@ export class VmService {
     return this.px.del<string>(`/nodes/${vm.node}/qemu/${vmid}`);
   }
 
+  /** Todas as VMs/templates do cluster com esse nome, sem filtro de visibilidade (unicidade, SPEC R4a). */
+  async findByName(name: string): Promise<ClusterVm[]> {
+    const wanted = name.toLowerCase();
+    return (await this.resources()).filter((v) => (v.name ?? '').toLowerCase() === wanted);
+  }
+
+  async getDescription(vm: ClusterVm): Promise<unknown> {
+    const cfg = await this.px.get<Record<string, unknown>>(`/nodes/${vm.node}/qemu/${vm.vmid}/config`);
+    return cfg.description;
+  }
+
+  async ensureRunning(vm: ClusterVm): Promise<void> {
+    if (vm.status !== 'running') await this.px.post(`/nodes/${vm.node}/qemu/${vm.vmid}/status/start`);
+  }
+
   private async waitTask(node: string, upid: string, timeoutMs = 120_000) {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -156,7 +175,10 @@ export class VmService {
     });
     await this.waitTask(node, upid);
 
-    const cfg: Record<string, string | number> = { tags: this.policy.clientTag };
+    const cfg: Record<string, string | number> = {
+      tags: [this.policy.clientTag, ...(input.extraTags ?? [])].join(';'),
+    };
+    if (input.description !== undefined) cfg.description = input.description;
     // vCPU = total. Fixa sockets=1 para que "cores" seja o total de vCPU
     // (senão herda sockets do template, ex.: 2 → o valor informado dobra).
     if (cores) { cfg.cores = cores; cfg.sockets = 1; }
