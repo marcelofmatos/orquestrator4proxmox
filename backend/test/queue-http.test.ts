@@ -60,6 +60,70 @@ describe('HttpQueue.claim', () => {
   });
 });
 
+describe('HttpQueue endurecimento', () => {
+  it('erro de rede não vaza a mensagem original', async () => {
+    const fn = (async () => { throw new Error('Bearer segredo-123 inválido'); }) as unknown as typeof fetch;
+    const e = await new HttpQueue(profile(), fn).claim().catch((x) => x);
+    expect(e).toBeInstanceOf(QueueError);
+    expect(e.message).not.toContain('segredo-123');
+  });
+
+  it('falha ao ler o corpo vira QueueError genérico', async () => {
+    const fn = (async () => ({ ok: true, status: 200, text: async () => { throw new Error('segredo-123'); } })) as unknown as typeof fetch;
+    const e = await new HttpQueue(profile(), fn).claim().catch((x) => x);
+    expect(e).toBeInstanceOf(QueueError);
+    expect(e.message).not.toContain('segredo-123');
+  });
+
+  it('HTTP != 2xx não lê o corpo', async () => {
+    let read = false;
+    const fn = (async () => ({ ok: false, status: 502, body: { cancel: async () => {} }, text: async () => { read = true; return 'x'; } })) as unknown as typeof fetch;
+    await expect(new HttpQueue(profile(), fn).claim()).rejects.toThrow('fila respondeu HTTP 502');
+    expect(read).toBe(false);
+  });
+
+  it('id numérico vira texto', async () => {
+    const f = fakeFetch([{ body: claimResponse({ jobId: 123 }) }]);
+    expect((await new HttpQueue(profile(), f.fn).claim())?.job.id).toBe('123');
+  });
+
+  it('só leaseUntil presente', async () => {
+    const f = fakeFetch([{ body: claimResponse({ leaseId: null }) }]);
+    expect((await new HttpQueue(profile(), f.fn).claim())?.job.lease).toEqual({ id: undefined, until: '2099-01-01T00:00:00Z' });
+  });
+
+  it('id vazio ou só espaços = invalid_job', async () => {
+    for (const jobId of ['', '   ']) {
+      const f = fakeFetch([{ body: claimResponse({ jobId }) }]);
+      expect((await new HttpQueue(profile(), f.fn).claim())?.problem).toBe('invalid_job');
+    }
+  });
+
+  it('corpo vazio = null = fila vazia', async () => {
+    const f = fakeFetch([{ body: '' }]);
+    expect(await new HttpQueue(profile(), f.fn).claim()).toBeNull();
+  });
+
+  it('renew renderiza o lease', async () => {
+    const f = fakeFetch([{ body: {} }]);
+    await new HttpQueue(profile(), f.fn).report('renew', { job: { lease: { id: 'l-1' } } });
+    expect(JSON.parse(f.calls[0].init.body as string)).toEqual({ action: 'renovar', leaseId: 'l-1' });
+  });
+
+  it('valores do job não alteram caminho/consulta da URL', async () => {
+    const f = fakeFetch([{ body: {} }]);
+    const p = profile({ report: { failed: { url: 'https://fila.exemplo/falhas/{{job.id}}', body: {} } } });
+    await new HttpQueue(p, f.fn).report('failed', { job: { id: '../admin?x=1' } });
+    expect(f.calls[0].url).toBe('https://fila.exemplo/falhas/..%2Fadmin%3Fx%3D1');
+  });
+
+  it('valor ausente na URL = QueueError', async () => {
+    const f = fakeFetch([]);
+    const p = profile({ report: { failed: { url: 'https://fila.exemplo/falhas/{{job.id}}', body: {} } } });
+    await expect(new HttpQueue(p, f.fn).report('failed', {})).rejects.toThrow('url do report incompleta');
+  });
+});
+
 describe('HttpQueue.report', () => {
   it('renderiza o corpo do evento', async () => {
     const f = fakeFetch([{ body: {} }]);

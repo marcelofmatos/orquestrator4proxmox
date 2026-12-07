@@ -1,5 +1,5 @@
 import type { QueueProfile } from './profile.js';
-import { getPath, renderText, renderValue, type Ctx } from './template.js';
+import { getPath, renderUrl, renderValue, type Ctx } from './template.js';
 
 export interface Job {
   id: string;
@@ -15,27 +15,35 @@ type Request = { method: string; url?: string; body?: unknown };
 export class QueueError extends Error {}
 
 const text = (v: unknown): string | undefined =>
-  (typeof v === 'string' || typeof v === 'number') && String(v) !== '' ? String(v) : undefined;
+  (typeof v === 'string' || typeof v === 'number') && String(v).trim() !== '' ? String(v).trim() : undefined;
 
 export class HttpQueue {
   constructor(private readonly p: QueueProfile, private readonly fetchFn: typeof fetch = fetch) {}
 
   private async send(req: Request, ctx: Ctx): Promise<unknown> {
-    const url = req.url ? renderText(req.url, ctx) : this.p.http.url;
+    let url = this.p.http.url;
+    if (req.url) {
+      try { url = renderUrl(req.url, ctx); } catch { throw new QueueError('url do report incompleta'); }
+    }
     const hasBody = req.body !== undefined && req.method !== 'GET';
-    let res: Response;
+    let raw: string;
     try {
-      res = await this.fetchFn(url, {
+      const res = await this.fetchFn(url, {
         method: req.method,
         headers: { 'Content-Type': 'application/json', ...this.p.http.headers },
         body: hasBody ? JSON.stringify(renderValue(req.body, ctx)) : undefined,
         signal: AbortSignal.timeout(this.p.http.timeout_s * 1000),
       });
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {});
+        throw new QueueError(`fila respondeu HTTP ${res.status}`);
+      }
+      raw = await res.text();
     } catch (e) {
-      throw new QueueError(`fila inacessível: ${(e as Error).message}`);
+      // a mensagem original pode conter cabeçalhos/URL com credenciais: nunca repassar
+      if (e instanceof QueueError) throw e;
+      throw new QueueError(`fila inacessível: ${(e as Error).name === 'TimeoutError' ? 'timeout' : 'erro de rede'}`);
     }
-    const raw = await res.text();
-    if (!res.ok) throw new QueueError(`fila respondeu HTTP ${res.status}`);
     try { return raw ? JSON.parse(raw) : null; } catch { throw new QueueError('fila respondeu JSON inválido'); }
   }
 

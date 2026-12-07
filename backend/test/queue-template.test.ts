@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getPath, renderValue, renderText } from '../src/queue/template.js';
+import { getPath, renderValue, renderText, renderUrl } from '../src/queue/template.js';
 
 describe('getPath', () => {
   it('lê caminho com pontos', () => expect(getPath({ a: { b: 1 } }, 'a.b')).toBe(1));
@@ -36,4 +36,13 @@ describe('valores da fila ficam literais', () => {
 describe('renderText', () => {
   it('sempre devolve string', () => expect(renderText('{{vm.id}}', { vm: { id: 5 } })).toBe('5'));
   it('valor ausente vira vazio', () => expect(renderText('{{x}}', {})).toBe(''));
+});
+
+describe('renderUrl', () => {
+  it('codifica valores substituídos', () =>
+    expect(renderUrl('https://x/{{a}}/f', { a: '../admin?x=1#' })).toBe('https://x/..%2Fadmin%3Fx%3D1%23/f'));
+  it('valor ausente ou vazio lança só com o caminho', () => {
+    expect(() => renderUrl('https://x/{{job.id}}', {})).toThrow('valor ausente na URL: job.id');
+    expect(() => renderUrl('https://x/{{a}}', { a: '' })).toThrow('valor ausente na URL: a');
+  });
 });

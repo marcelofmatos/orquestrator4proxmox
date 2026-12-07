@@ -37,3 +37,12 @@ export function renderText(tpl: string, ctx: Ctx): string {
   const r = renderString(tpl, ctx);
   return r === null ? '' : String(r);
 }
+
+/** Como renderText, mas cada valor é codificado para URL; valor ausente lança (só o caminho na mensagem). */
+export function renderUrl(tpl: string, ctx: Ctx): string {
+  return tpl.replace(PART, (_m, p: string) => {
+    const v = getPath(ctx, p);
+    if (v === undefined || v === null || String(v) === '') throw new Error(`valor ausente na URL: ${p}`);
+    return encodeURIComponent(String(v));
+  });
+}

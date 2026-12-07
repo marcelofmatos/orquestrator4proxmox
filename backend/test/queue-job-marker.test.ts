@@ -14,6 +14,12 @@ describe('job marker', () => {
   it('valores não quebram o bloco', () => {
     const notes = buildJobMarker('a\nb-->c', { x: 'y\n-->' });
     expect(notes.match(/-->/g)).toHaveLength(1);
-    expect(readJobMarkerId(notes)).toBe('a bc');
+    expect(readJobMarkerId(notes)).toBe('a\nb-->c');
+  });
+  it.each(['job-1--->->', 'a\nb-->c', 'x\nid=forjado'])('ida e volta exata: %j', (x) => {
+    const m = buildJobMarker(x, { k: x });
+    expect(readJobMarkerId(m)).toBe(x);
+    expect(m.match(/-->/g)).toHaveLength(1);
+    expect(m.split('\n').filter((l) => l.startsWith('id='))).toHaveLength(1);
   });
 });
