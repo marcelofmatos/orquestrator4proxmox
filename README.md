@@ -126,10 +126,14 @@ de YAML mostra só arquivo e linha).
 - **Rede:** o container precisa alcançar os DNS de `unique_check.dns`.
 - **Wildcard:** não use `public_hosts` sob um domínio com DNS wildcard (ex.: `*.marcelomatos.dev` tem um CNAME
   wildcard), porque todo nome resolveria e daria conflito.
-- **Fail-fast:** `QUEUE_PROFILE_FILE` apontando para um arquivo inexistente aborta o boot. Antes de iniciar, o
-  worker confere no Proxmox que `vm.template_id` é um template ofertável, que o plano fixo existe nele e que
-  `vm.tag` não é tag oculta; se não, o processo sai com erro. Perfil com `enabled` diferente de `true` só
-  registra uma linha dizendo que o worker está desligado.
+- **Fail-fast:** `QUEUE_PROFILE_FILE` apontando para um arquivo inexistente aborta o boot, assim como `vm.tag`
+  igual a uma tag oculta. Perfil com `enabled` diferente de `true` só registra uma linha dizendo que o worker
+  está desligado.
+- **Checagem no Proxmox antes de iniciar:** o worker confere que `vm.template_id` é um template ofertável e que
+  o plano fixo existe nele. Com o Proxmox fora, o painel sobe normalmente e o worker loga `worker de fila
+  aguardando Proxmox: …` e tenta de novo com o backoff (`poll_interval_s` dobrando até `backoff_max_s`). Se o
+  Proxmox responde e a checagem falha, o worker loga o erro uma vez e não inicia (o painel segue no ar);
+  corrija o perfil e reinicie.
 - **Desligamento:** em `SIGTERM`/`SIGINT` o worker termina o job em andamento (nunca corta um clone) e só
   então o servidor fecha.
 

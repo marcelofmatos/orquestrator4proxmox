@@ -12,7 +12,7 @@ import { HttpQueue } from './queue/http-queue.js';
 import { QueueWorker } from './queue/worker.js';
 import { makeResolver } from './queue/uniqueness.js';
 import { writeGuestContext } from './queue/guest-context.js';
-import { preflight } from './queue/preflight.js';
+import { checkProfileConfig, startWhenReady } from './queue/preflight.js';
 
 const cfg = loadConfig();
 // perfil inválido com enabled: true derruba o boot (SPEC T2): fila parada em silêncio é pior
@@ -40,30 +40,41 @@ app.setNotFoundHandler((req, reply) => {
   return reply.sendFile('index.html', frontendDir);
 });
 
-async function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
+function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
   try {
-    await preflight(profile, vmService, cfg.proxmox.hiddenTags);
+    checkProfileConfig(profile, cfg.proxmox.hiddenTags);
   } catch (e) {
-    // mesmo fail-fast do perfil inválido: worker ligado e incoerente não sobe calado
+    // mesmo fail-fast do perfil inválido: erro de configuração, sem depender do Proxmox
     console.error(`worker de fila não iniciado: ${(e as Error).message}`);
     process.exit(1);
   }
-  const worker = new QueueWorker(profile, {
-    queue: new HttpQueue(profile),
-    vms: vmService,
-    clientTag: cfg.proxmox.clientTag,
-    writeContext: (node, vmid, data) =>
-      writeGuestContext(px, node, vmid, data, { timeoutMs: profile.vm.guest_agent_timeout_s * 1000 }),
-    resolve: makeResolver(),
-    log: (entry) => console.log(JSON.stringify({ ts: new Date().toISOString(), component: 'queue-worker', ...entry })),
+  let worker: QueueWorker | undefined;
+  // Proxmox fora na partida não derruba o painel: o worker espera em segundo plano
+  const waiting = new AbortController();
+  const ready = startWhenReady(profile, vmService, {
+    signal: waiting.signal,
+    log: (level, msg) => (level === 'error' ? console.error(msg) : console.log(msg)),
+    start: () => {
+      worker = new QueueWorker(profile, {
+        queue: new HttpQueue(profile),
+        vms: vmService,
+        clientTag: cfg.proxmox.clientTag,
+        writeContext: (node, vmid, data) =>
+          writeGuestContext(px, node, vmid, data, { timeoutMs: profile.vm.guest_agent_timeout_s * 1000 }),
+        resolve: makeResolver(),
+        log: (entry) => console.log(JSON.stringify({ ts: new Date().toISOString(), component: 'queue-worker', ...entry })),
+      });
+      worker.start();
+      console.log(`worker de fila ativo: template ${profile.vm.template_id}, intervalo ${profile.poll_interval_s}s`);
+    },
   });
-  worker.start();
-  console.log(`worker de fila ativo: template ${profile.vm.template_id}, intervalo ${profile.poll_interval_s}s`);
   let closing = false;
   const shutdown = async () => {
     if (closing) return;
     closing = true;
-    await worker.stop();
+    waiting.abort();
+    await ready;
+    await worker?.stop();
     await app.close();
     process.exit(0);
   };
@@ -75,6 +86,6 @@ async function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
 app.listen({ host: '0.0.0.0', port: cfg.port })
   .then(() => {
     console.log(`orquestrator4proxmox v${process.env.APP_VERSION ?? 'dev'} escutando em :${cfg.port}`);
-    if (queueProfile) return startQueueWorker(queueProfile);
+    if (queueProfile) startQueueWorker(queueProfile);
   })
   .catch((e) => { console.error(e); process.exit(1); });
