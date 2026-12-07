@@ -59,7 +59,7 @@ export class QueueWorker {
     let logName: string | undefined; // só o nome já validado vai para o log
     const fail = async (code: string): Promise<Outcome> => {
       this.d.log({ event: 'job_failed', job: job.id, name: logName, code });
-      await this.report('failed', { ...ctx, error: { code } });
+      await this.report('failed', { ...ctx, error: { code } }, job.id);
       return 'failed';
     };
 
@@ -126,7 +126,7 @@ export class QueueWorker {
       return fail('guest_context_failed');
     }
 
-    await this.report('created', ctx);
+    await this.report('created', ctx, job.id);
     this.d.log({ event: 'job_done', job: job.id, name, vmid: vm.vmid });
     return 'created';
   }
@@ -143,21 +143,23 @@ export class QueueWorker {
     return allowed.length === 0 || allowed.includes(plan) ? plan : null;
   }
 
-  /** guest_context: caminho → chave = último segmento (result.orderRef → orderRef). */
+  /** guest_context: caminho → chave = último segmento (result.orderRef → orderRef). Só escalares. */
   private contextValues(job: Job): Record<string, string> {
     const out: Record<string, string> = {};
     for (const path of this.p.guest_context) {
       const v = getPath(job.attrs, path);
-      if (v !== undefined && v !== null) out[path.split('.').pop() as string] = String(v);
+      if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+        out[path.split('.').pop() as string] = String(v);
+      }
     }
     return out;
   }
 
-  private async report(event: ReportEvent, ctx: Ctx): Promise<void> {
+  private async report(event: ReportEvent, ctx: Ctx, jobId: string): Promise<void> {
     try {
       await this.d.queue.report(event, ctx);
     } catch (e) {
-      this.d.log({ event: 'report_failed', report: event, message: (e as Error).message });
+      this.d.log({ event: 'report_failed', job: jobId, report: event, message: (e as Error).message });
     }
   }
 
@@ -166,7 +168,7 @@ export class QueueWorker {
     if (!until || !this.p.report.renew) return;
     const left = Date.parse(until) - this.now();
     // validade ilegível (NaN) conta como vencendo
-    if (!(left >= RENEW_MARGIN_MS)) await this.report('renew', ctx);
+    if (!(left >= RENEW_MARGIN_MS)) await this.report('renew', ctx, job.id);
   }
 
   private now(): number {

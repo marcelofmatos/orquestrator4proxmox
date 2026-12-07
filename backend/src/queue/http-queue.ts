@@ -33,6 +33,8 @@ export class HttpQueue {
         headers: { 'Content-Type': 'application/json', ...this.p.http.headers },
         body: hasBody ? JSON.stringify(renderValue(req.body, ctx)) : undefined,
         signal: AbortSignal.timeout(this.p.http.timeout_s * 1000),
+        // redirect levaria o token para outro destino: vira erro genérico
+        redirect: 'error',
       });
       if (!res.ok) {
         await res.body?.cancel().catch(() => {});

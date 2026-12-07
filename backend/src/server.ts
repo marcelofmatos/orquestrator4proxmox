@@ -12,10 +12,14 @@ import { HttpQueue } from './queue/http-queue.js';
 import { QueueWorker } from './queue/worker.js';
 import { makeResolver } from './queue/uniqueness.js';
 import { writeGuestContext } from './queue/guest-context.js';
+import { preflight } from './queue/preflight.js';
 
 const cfg = loadConfig();
 // perfil inválido com enabled: true derruba o boot (SPEC T2): fila parada em silêncio é pior
 const queueProfile = loadProfile(cfg.queueProfileFile);
+if (cfg.queueProfileFile && !queueProfile) {
+  console.log(`worker de fila desligado: ${cfg.queueProfileFile} sem enabled: true`);
+}
 const px = new ProxmoxClient(cfg.proxmox);
 const vmService = new VmService(px, { clientTag: cfg.proxmox.clientTag, hiddenTags: cfg.proxmox.hiddenTags }, cfg.proxmox.targetStorage);
 const ldapDeps = defaultDeps(cfg.ldap);
@@ -36,7 +40,14 @@ app.setNotFoundHandler((req, reply) => {
   return reply.sendFile('index.html', frontendDir);
 });
 
-function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
+async function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
+  try {
+    await preflight(profile, vmService, cfg.proxmox.hiddenTags);
+  } catch (e) {
+    // mesmo fail-fast do perfil inválido: worker ligado e incoerente não sobe calado
+    console.error(`worker de fila não iniciado: ${(e as Error).message}`);
+    process.exit(1);
+  }
   const worker = new QueueWorker(profile, {
     queue: new HttpQueue(profile),
     vms: vmService,
@@ -64,6 +75,6 @@ function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
 app.listen({ host: '0.0.0.0', port: cfg.port })
   .then(() => {
     console.log(`orquestrator4proxmox v${process.env.APP_VERSION ?? 'dev'} escutando em :${cfg.port}`);
-    if (queueProfile) startQueueWorker(queueProfile);
+    if (queueProfile) return startQueueWorker(queueProfile);
   })
   .catch((e) => { console.error(e); process.exit(1); });

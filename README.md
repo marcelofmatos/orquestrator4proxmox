@@ -110,20 +110,26 @@ de YAML mostra só arquivo e linha).
   `unique_check.dns` e os `public_hosts`. No DNS, NXDOMAIN e NOERROR sem registro A/AAAA (negação compacta,
   como no Cloudflare) significam nome livre. Registro A/AAAA é conflito (`name_conflict`). Qualquer outra
   falha (timeout, SERVFAIL, REFUSED) **adia** o pedido, sem criar nada e sem reportar: o lease vence e o
-  item volta.
+  item volta. Erro transitório do Proxmox ao checar o nome também adia, mas erro do Proxmox durante a
+  criação (clone, configuração, ligar a VM) reporta `failed` com `proxmox_failed`.
 - **Idempotência:** a marca `<!-- o4p-job id=… -->` vai nas Notes **já no clone**. Mesmo job = retentativa
   (não clona de novo). Se a VM do job ainda estiver bloqueada (clone em andamento), o pedido é adiado. Se ela
   existe mas não tem a tag de cliente ou `vm.tag` (o clone passou de `vm.clone_timeout_s` ou o processo caiu
   antes da configuração), a retentativa aplica tags, plano, Notes e disco antes de ligá-la. Outro
   job com o mesmo nome = conflito. A marca tem limite de 8 KiB (acima disso, `invalid_job`).
 - **Contexto na VM:** `/etc/o4p/job.json` (0600, dentro de `/etc/o4p` com 0700), gravado pelo guest agent,
-  para o Ansible confirmar à fila. O JSON tem limite de 60 KiB e não leva segredos.
+  para o Ansible confirmar à fila. O JSON tem limite de 60 KiB e não leva segredos. O `lease.until` gravado é
+  o do momento do claim (uma renovação depois não o atualiza). Só valores escalares de `guest_context` entram,
+  e dois caminhos com o mesmo último segmento (a chave no JSON) invalidam o perfil.
 - **Logs:** JSON por etapa (`component: queue-worker`), sem segredos. Pedidos adiados aparecem como
   `job_deferred`.
 - **Rede:** o container precisa alcançar os DNS de `unique_check.dns`.
 - **Wildcard:** não use `public_hosts` sob um domínio com DNS wildcard (ex.: `*.marcelomatos.dev` tem um CNAME
   wildcard), porque todo nome resolveria e daria conflito.
-- **Fail-fast:** `QUEUE_PROFILE_FILE` apontando para um arquivo inexistente aborta o boot.
+- **Fail-fast:** `QUEUE_PROFILE_FILE` apontando para um arquivo inexistente aborta o boot. Antes de iniciar, o
+  worker confere no Proxmox que `vm.template_id` é um template ofertável, que o plano fixo existe nele e que
+  `vm.tag` não é tag oculta; se não, o processo sai com erro. Perfil com `enabled` diferente de `true` só
+  registra uma linha dizendo que o worker está desligado.
 - **Desligamento:** em `SIGTERM`/`SIGINT` o worker termina o job em andamento (nunca corta um clone) e só
   então o servidor fecha.
 

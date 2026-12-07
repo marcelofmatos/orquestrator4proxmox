@@ -37,6 +37,12 @@ describe('checkName (SPEC R4)', () => {
     expect((await checkName('acme', 'job-1', uc, lookup([vm], '# manual'), vi.fn())).kind).toBe('conflict');
   });
 
+  it('template com a marca do mesmo job = conflito, nunca retentativa', async () => {
+    const tpl = { ...vm, template: 1 };
+    const r = await checkName('acme', 'job-1', uc, lookup([tpl], buildJobMarker('job-1')), vi.fn());
+    expect(r).toEqual({ kind: 'conflict', where: 'proxmox' });
+  });
+
   it('guest que não é qemu (lxc) = conflito, sem ler Notes', async () => {
     const l = lookup([{ ...vm, type: 'lxc' }], buildJobMarker('job-1'));
     expect(await checkName('acme', 'job-1', uc, l, vi.fn())).toEqual({ kind: 'conflict', where: 'proxmox' });

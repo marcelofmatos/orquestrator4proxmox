@@ -68,6 +68,15 @@ describe('HttpQueue endurecimento', () => {
     expect(e.message).not.toContain('segredo-123');
   });
 
+  it('redirect não é seguido: vira QueueError genérico', async () => {
+    // fetch real com redirect: 'error' rejeita com TypeError; sem isso seguiria para outro host
+    const fn = vi.fn(async (_url: string, init: RequestInit) => {
+      if (init.redirect === 'error') throw new TypeError('fetch failed');
+      return new Response(JSON.stringify(claimResponse()), { status: 200 });
+    }) as unknown as typeof fetch;
+    await expect(new HttpQueue(profile(), fn).claim()).rejects.toThrow(new QueueError('fila inacessível: erro de rede'));
+  });
+
   it('falha ao ler o corpo vira QueueError genérico', async () => {
     const fn = (async () => ({ ok: true, status: 200, text: async () => { throw new Error('segredo-123'); } })) as unknown as typeof fetch;
     const e = await new HttpQueue(profile(), fn).claim().catch((x) => x);

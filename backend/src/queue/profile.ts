@@ -82,6 +82,15 @@ const schema = z.object({
   }),
   guest_context: z.array(z.string()).default([]),
 }).superRefine((p, ctx) => {
+  // a chave no job.json é o último segmento do caminho: dois caminhos com o mesmo fim se sobrescreveriam
+  const seen = new Set<string>();
+  for (const path of p.guest_context) {
+    const key = path.split('.').pop() as string;
+    if (seen.has(key)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['guest_context'], message: `chave '${key}' repetida` });
+    }
+    seen.add(key);
+  }
   // plano vindo do pedido só dentro de uma lista fechada (SPEC R2, T22)
   if (p.vm.plan?.includes('{{') && p.vm.allowed_plans.length === 0) {
     ctx.addIssue({

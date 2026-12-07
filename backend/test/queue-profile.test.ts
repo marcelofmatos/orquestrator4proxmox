@@ -76,6 +76,11 @@ describe('parseProfile — robustez', () => {
     expect(msg).toMatch(/claim\.method/);
     expect(msg).not.toContain('segredo-123');
   });
+  it('guest_context com último segmento repetido derruba nomeando a chave', () => {
+    expect(() => profile({ guest_context: ['result.orderRef', 'meta.orderRef'] }))
+      .toThrow(/guest_context.*orderRef/);
+  });
+
   it('name_pattern inválido vira erro de perfil', () => {
     expect(() => profile({ vm: { ...(rawProfile().vm as object), name_pattern: '(' } }))
       .toThrow(/perfil de fila inválido: vm\.name_pattern: regex inválida/);

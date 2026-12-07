@@ -53,7 +53,9 @@ export async function checkName(
   resolve: ResolveFn,
 ): Promise<NameCheck> {
   const same = await vms.findByName(name);
-  if (same.length > 1 || (same.length === 1 && same[0].type !== 'qemu')) return { kind: 'conflict', where: 'proxmox' };
+  // template nunca é a VM de um job, mesmo com a marca nas Notes (ex.: VM convertida)
+  const notGuest = (v: ClusterVm) => v.type !== 'qemu' || v.template === 1;
+  if (same.length > 1 || (same.length === 1 && notGuest(same[0]))) return { kind: 'conflict', where: 'proxmox' };
   if (same.length === 1) {
     const owner = readJobMarkerId(await vms.getDescription(same[0]));
     return owner === jobId ? { kind: 'retry', vm: same[0] } : { kind: 'conflict', where: 'proxmox' };

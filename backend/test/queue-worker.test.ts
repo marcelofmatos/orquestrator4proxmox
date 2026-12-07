@@ -209,6 +209,26 @@ describe('QueueWorker.process', () => {
     expect(d.vms.create).toHaveBeenCalled();
   });
 
+  it('valor não escalar do guest_context fica de fora (nunca "[object Object]")', async () => {
+    const { d } = deps();
+    const j = job({ attrs: claimResponse({ orderRef: { a: 1 } }) });
+    expect(await new QueueWorker(profile(), d).process({ job: j })).toBe('created');
+    expect(d.writeContext).toHaveBeenCalledWith('n1', 105, expect.objectContaining({ context: {} }));
+    expect(d.vms.create).toHaveBeenCalledWith(
+      expect.objectContaining({ description: buildJobMarker('job-1', {}) }), expect.anything());
+  });
+
+  it('retentativa: ensureRunning falhou = proxmox_failed', async () => {
+    const vm = { vmid: 120, name: 'acme', node: 'n2', status: 'stopped', type: 'qemu', tags: 'cliente;fila' };
+    const { d, reports } = deps();
+    d.vms.findByName = vi.fn(async () => [vm]);
+    d.vms.getDescription = vi.fn(async () => buildJobMarker('job-1'));
+    d.vms.ensureRunning = vi.fn(async () => { throw new Error('start'); });
+    expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('failed');
+    expect(reports[0].ctx.error.code).toBe('proxmox_failed');
+    expect(d.writeContext).not.toHaveBeenCalled();
+  });
+
   it('Notes acima de 8 KiB = invalid_job sem tocar o Proxmox', async () => {
     const { d, reports } = deps();
     const j = job({ attrs: claimResponse({ orderRef: 'x'.repeat(9000) }) });
@@ -222,7 +242,7 @@ describe('QueueWorker.process', () => {
     const { d, logs } = deps();
     d.queue.report = vi.fn(async () => { throw new Error('fila fora'); });
     expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('created');
-    expect(logs.some((l) => l.event === 'report_failed')).toBe(true);
+    expect(logs).toContainEqual({ event: 'report_failed', job: 'job-1', report: 'created', message: 'fila fora' });
   });
 
   it('lease perto do fim com renew configurado: renova antes do clone (T17)', async () => {
@@ -373,6 +393,32 @@ describe('QueueWorker laço (T3/T15)', () => {
     await finished;
     await w.stop();
     expect(claimsAtFirstSleep).toBe(2);
+  });
+
+  it('erro inesperado dentro do process vira poll_error e o laço continua', async () => {
+    const { d, logs } = deps();
+    let calls = 0;
+    let finish!: () => void;
+    const finished = new Promise<void>((r) => { finish = r; });
+    let w!: QueueWorker;
+    d.queue.claim = vi.fn(async () => {
+      if (++calls === 2) { void w.stop(); finish(); return null; }
+      return { job: job() };
+    });
+    d.writeContext = vi.fn(async () => {});
+    const log = d.log;
+    let thrown = false;
+    w = new QueueWorker(profile(), {
+      ...d,
+      // falha fora dos try internos: o log da etapa vm_created lança uma vez
+      log: (e) => { if (e.event === 'vm_created' && !thrown) { thrown = true; throw new Error('inesperado'); } log(e); },
+      sleep: async () => {},
+    });
+    w.start();
+    await finished;
+    await w.stop();
+    expect(calls).toBe(2);
+    expect(logs).toContainEqual(expect.objectContaining({ event: 'poll_error', message: 'inesperado' }));
   });
 
   it('stop() interrompe a pausa do intervalo sem esperar o poll', async () => {
