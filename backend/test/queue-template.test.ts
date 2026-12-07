@@ -1,0 +1,30 @@
+import { describe, it, expect } from 'vitest';
+import { getPath, renderValue, renderText } from '../src/queue/template.js';
+
+describe('getPath', () => {
+  it('lê caminho com pontos', () => expect(getPath({ a: { b: 1 } }, 'a.b')).toBe(1));
+  it('caminho ausente = undefined', () => expect(getPath({ a: null }, 'a.b')).toBeUndefined());
+  it('não lê propriedades herdadas', () => expect(getPath({}, 'constructor')).toBeUndefined());
+});
+
+describe('renderValue', () => {
+  const ctx = { job: { id: 'j1', n: 7, ok: false, nada: null }, vm: { id: 105 } };
+  it('valor só com template mantém o tipo', () => {
+    expect(renderValue({ a: '{{vm.id}}', b: '{{job.ok}}', c: '{{job.nada}}', d: '{{job.falta}}' }, ctx))
+      .toEqual({ a: 105, b: false, c: null, d: null });
+  });
+  it('template dentro de texto vira string', () => {
+    expect(renderValue('vm-{{vm.id}}-{{job.falta}}', ctx)).toBe('vm-105-');
+  });
+  it('percorre arrays e objetos aninhados', () => {
+    expect(renderValue({ l: ['{{job.id}}', { x: '{{job.n}}' }] }, ctx)).toEqual({ l: ['j1', { x: 7 }] });
+  });
+  it('não avalia expressões', () => {
+    expect(renderValue('{{job.id + 1}}', ctx)).toBe('{{job.id + 1}}');
+  });
+});
+
+describe('renderText', () => {
+  it('sempre devolve string', () => expect(renderText('{{vm.id}}', { vm: { id: 5 } })).toBe('5'));
+  it('valor ausente vira vazio', () => expect(renderText('{{x}}', {})).toBe(''));
+});
