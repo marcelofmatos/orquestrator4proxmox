@@ -14,6 +14,10 @@ import { makeResolver } from './queue/uniqueness.js';
 import { writeGuestContext } from './queue/guest-context.js';
 import { checkProfileConfig, startWhenReady } from './queue/preflight.js';
 
+const appVersion = process.env.APP_VERSION ?? 'dev';
+// primeira linha do log, antes de config e serviços externos: identifica a versão mesmo se o boot falhar
+console.log(`orquestrator4proxmox ${appVersion} iniciando`);
+
 const cfg = loadConfig();
 // perfil inválido com enabled: true derruba o boot (SPEC T2): fila parada em silêncio é pior
 const queueProfile = loadProfile(cfg.queueProfileFile);
@@ -67,24 +71,31 @@ function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
       console.log(`worker de fila ativo: template ${profile.vm.template_id}, intervalo ${profile.poll_interval_s}s`);
     },
   });
-  let closing = false;
-  const shutdown = async () => {
-    if (closing) return;
-    closing = true;
+  return async () => {
     waiting.abort();
     await ready;
     await worker?.stop();
-    await app.close();
-    process.exit(0);
   };
-  const onSignal = () => { shutdown().catch((e) => { console.error(e); process.exit(1); }); };
-  process.once('SIGTERM', onSignal);
-  process.once('SIGINT', onSignal);
 }
+
+// sempre registrado: no container o Node é PID 1 e, sem handler, o kernel ignora o SIGTERM
+// (o Docker esperaria todo o stop_grace_period para mandar SIGKILL)
+let stopQueueWorker: (() => Promise<void>) | undefined;
+let closing = false;
+const shutdown = async () => {
+  if (closing) return;
+  closing = true;
+  await stopQueueWorker?.();
+  await app.close();
+  process.exit(0);
+};
+const onSignal = () => { shutdown().catch((e) => { console.error(e); process.exit(1); }); };
+process.once('SIGTERM', onSignal);
+process.once('SIGINT', onSignal);
 
 app.listen({ host: '0.0.0.0', port: cfg.port })
   .then(() => {
-    console.log(`orquestrator4proxmox v${process.env.APP_VERSION ?? 'dev'} escutando em :${cfg.port}`);
-    if (queueProfile) startQueueWorker(queueProfile);
+    console.log(`orquestrator4proxmox v${appVersion} escutando em :${cfg.port}`);
+    if (queueProfile && !closing) stopQueueWorker = startQueueWorker(queueProfile);
   })
   .catch((e) => { console.error(e); process.exit(1); });
