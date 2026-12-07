@@ -83,6 +83,49 @@ describe('QueueWorker.process', () => {
     expect(reports[0].ctx.vm).toEqual({ id: 120, node: 'n2', name: 'acme' });
   });
 
+  it('retentativa com a VM ainda travada (clone em andamento) adia sem report nem ensureRunning', async () => {
+    const vm = { vmid: 120, name: 'acme', node: 'n2', status: 'stopped', type: 'qemu', lock: 'clone' };
+    const { d, reports, logs } = deps();
+    d.vms.findByName = vi.fn(async () => [vm]);
+    d.vms.getDescription = vi.fn(async () => buildJobMarker('job-1'));
+    expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('deferred');
+    expect(reports).toEqual([]);
+    expect(d.vms.ensureRunning).not.toHaveBeenCalled();
+    expect(d.writeContext).not.toHaveBeenCalled();
+    expect(logs).toContainEqual({ event: 'job_deferred', job: 'job-1', name: 'acme', reason: 'vm_locked' });
+  });
+
+  it('retentativa: não renova antes de ligar a VM (só antes do contexto)', async () => {
+    const vm = { vmid: 120, name: 'acme', node: 'n2', status: 'stopped', type: 'qemu' };
+    const { d } = deps();
+    d.vms.findByName = vi.fn(async () => [vm]);
+    d.vms.getDescription = vi.fn(async () => buildJobMarker('job-1'));
+    const soon = new Date(NOW + 30_000).toISOString();
+    await new QueueWorker(profile(), d).process({ job: job({ lease: { id: 'l-1', until: soon } }) });
+    const report = d.queue.report as ReturnType<typeof vi.fn>;
+    const ensure = d.vms.ensureRunning as ReturnType<typeof vi.fn>;
+    const renewOrder = report.mock.calls.map((c, i) => [c[0], report.mock.invocationCallOrder[i]] as const)
+      .filter(([ev]) => ev === 'renew').map(([, o]) => o);
+    expect(renewOrder).toHaveLength(1);
+    expect(renewOrder[0]).toBeGreaterThan(ensure.mock.invocationCallOrder[0]);
+  });
+
+  it('erro do Proxmox na checagem do nome adia e loga a mensagem, sem report', async () => {
+    const { d, reports, logs } = deps();
+    d.vms.findByName = vi.fn(async () => { throw new Error('erro proxmox 500'); });
+    expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('deferred');
+    expect(reports).toEqual([]);
+    expect(d.vms.create).not.toHaveBeenCalled();
+    expect(logs).toContainEqual({ event: 'job_deferred', job: 'job-1', name: 'acme', reason: 'erro proxmox 500' });
+  });
+
+  it('invalid_name não leva o texto bruto do cliente a nenhum log', async () => {
+    const { d, logs } = deps();
+    await new QueueWorker(profile(), d).process({ job: job({ client: 'Pessoa@Exemplo.com' }) });
+    expect(logs.find((l) => l.event === 'job_failed')).toMatchObject({ code: 'invalid_name', name: undefined });
+    expect(JSON.stringify(logs)).not.toContain('Pessoa@Exemplo.com');
+  });
+
   it('nome de outra máquina = name_conflict (T10/T11)', async () => {
     const { d, reports } = deps({ resolve: vi.fn(async () => true) });
     expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('failed');
@@ -131,6 +174,12 @@ describe('QueueWorker.process', () => {
     const { d, reports } = deps();
     const soon = new Date(NOW + 30_000).toISOString();
     await new QueueWorker(profile(), d).process({ job: job({ lease: { id: 'l-1', until: soon } }) });
+    expect(reports[0].event).toBe('renew');
+  });
+
+  it('lease com validade ilegível conta como vencendo: renova', async () => {
+    const { d, reports } = deps();
+    await new QueueWorker(profile(), d).process({ job: job({ lease: { id: 'l-1', until: 'amanhã' } }) });
     expect(reports[0].event).toBe('renew');
   });
 
@@ -230,6 +279,45 @@ describe('QueueWorker laço (T3/T15)', () => {
     await finished;
     await w.stop();
     expect(delays).toEqual([60_000, 100_000, 100_000, 30_000]);
+  });
+
+  it('após failed espera o intervalo base (fila envenenada não gira quente)', async () => {
+    const delays: number[] = [];
+    const { d } = deps();
+    let calls = 0;
+    let finish!: () => void;
+    const finished = new Promise<void>((r) => { finish = r; });
+    let w!: QueueWorker;
+    d.queue.claim = vi.fn(async () => {
+      // trava de segurança: sem pausa o laço nunca cederia
+      if (++calls > 5) { void w.stop(); finish(); }
+      return { job: job(), problem: 'invalid_job' as const };
+    });
+    w = new QueueWorker(profile({ poll_interval_s: 30 }), {
+      ...d,
+      sleep: async (ms) => { delays.push(ms); if (delays.length === 2) { void w.stop(); finish(); } },
+    });
+    w.start();
+    await finished;
+    await w.stop();
+    expect(delays).toEqual([30_000, 30_000]);
+  });
+
+  it('após created busca o próximo sem pausa (drena a fila)', async () => {
+    const { d } = deps();
+    let calls = 0;
+    d.queue.claim = vi.fn(async () => (++calls === 1 ? { job: job() } : null));
+    let claimsAtFirstSleep = -1;
+    let finish!: () => void;
+    const finished = new Promise<void>((r) => { finish = r; });
+    const w = new QueueWorker(profile(), {
+      ...d,
+      sleep: async () => { claimsAtFirstSleep = calls; void w.stop(); finish(); },
+    });
+    w.start();
+    await finished;
+    await w.stop();
+    expect(claimsAtFirstSleep).toBe(2);
   });
 
   it('stop() interrompe a pausa do intervalo sem esperar o poll', async () => {

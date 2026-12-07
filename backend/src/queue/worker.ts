@@ -5,7 +5,7 @@ import type { QueueProfile } from './profile.js';
 import type { ClaimResult, Job, ReportEvent } from './http-queue.js';
 import type { GuestContext } from './guest-context.js';
 import { getPath, renderText, type Ctx } from './template.js';
-import { checkName, DnsUnavailableError, type NameCheck, type NameLookup, type ResolveFn } from './uniqueness.js';
+import { checkName, type NameCheck, type NameLookup, type ResolveFn } from './uniqueness.js';
 import { buildJobMarker } from './job-marker.js';
 
 export interface WorkerDeps {
@@ -75,14 +75,18 @@ export class QueueWorker {
     try {
       check = await checkName(name, job.id, this.p.vm.unique_check, this.d.vms, this.d.resolve);
     } catch (e) {
-      if (!(e instanceof DnsUnavailableError)) throw e;
-      // não arrisca: sem report, o lease vence e o item volta para a fila (SPEC R4)
-      this.d.log({ event: 'job_deferred', job: job.id, name, reason: e.message });
+      // DNS ou Proxmox sem resposta: não arrisca. Sem report, o lease vence e o item volta (SPEC R4)
+      this.d.log({ event: 'job_deferred', job: job.id, name, reason: (e as Error).message });
       return 'deferred';
     }
     if (check.kind === 'conflict') {
       this.d.log({ event: 'name_conflict', job: job.id, name, where: check.where });
       return fail('name_conflict');
+    }
+    if (check.kind === 'retry' && check.vm.lock) {
+      // VM do próprio job ainda em clone/operação: tenta de novo quando o lease vencer
+      this.d.log({ event: 'job_deferred', job: job.id, name, reason: 'vm_locked' });
+      return 'deferred';
     }
 
     let vm: { vmid: number; node: string };
@@ -91,7 +95,7 @@ export class QueueWorker {
         await this.d.vms.ensureRunning(check.vm);
         vm = { vmid: check.vm.vmid, node: check.vm.node };
       } else {
-        await this.renewIfNeeded(ctx);
+        await this.renewIfNeeded(job, ctx);
         vm = await this.d.vms.create({
           templateId: this.p.vm.template_id, name, plan, start: true,
           extraTags: [this.p.vm.tag], description,
@@ -105,7 +109,7 @@ export class QueueWorker {
     this.d.log({ event: check.kind === 'retry' ? 'vm_reused' : 'vm_created', job: job.id, name, vmid: vm.vmid, node: vm.node });
 
     try {
-      await this.renewIfNeeded(ctx);
+      await this.renewIfNeeded(job, ctx);
       await this.d.writeContext(vm.node, vm.vmid, { id: job.id, client: job.client, lease: job.lease, context: extra });
     } catch (e) {
       this.d.log({ event: 'guest_context_error', job: job.id, name, message: (e as Error).message });
@@ -147,10 +151,12 @@ export class QueueWorker {
     }
   }
 
-  private async renewIfNeeded(ctx: Ctx): Promise<void> {
-    const until = (ctx.job as Job).lease?.until;
+  private async renewIfNeeded(job: Job, ctx: Ctx): Promise<void> {
+    const until = job.lease?.until;
     if (!until || !this.p.report.renew) return;
-    if (Date.parse(until) - this.now() < RENEW_MARGIN_MS) await this.report('renew', ctx);
+    const left = Date.parse(until) - this.now();
+    // validade ilegível (NaN) conta como vencendo
+    if (!(left >= RENEW_MARGIN_MS)) await this.report('renew', ctx);
   }
 
   private now(): number {
@@ -174,7 +180,8 @@ export class QueueWorker {
       try {
         const out = await this.tick();
         delay = base;
-        if (out === 'created' || out === 'failed') continue; // drena a fila sem esperar
+        // só created drena sem esperar: failed em série (fila envenenada, Proxmox fora) não gira quente
+        if (out === 'created') continue;
       } catch (e) {
         delay = Math.min(delay * 2, max);
         this.d.log({ event: 'poll_error', message: (e as Error).message, retry_in_s: delay / 1000 });
