@@ -23,7 +23,7 @@ describe('writeGuestContext (SPEC R6)', () => {
     await writeGuestContext(px as any, 'n1', 105, data, { timeoutMs: 1000, pollMs: 0 });
     expect(calls).toEqual([
       'ping', 'ping', 'ping',
-      'mkdir -p -m 0700 /etc/o4p',
+      'install -d -m 0700 /etc/o4p',
       'write /etc/o4p/job.json',
       'chmod 0600 /etc/o4p/job.json',
     ]);
@@ -49,5 +49,12 @@ describe('writeGuestContext (SPEC R6)', () => {
     const { px } = fakePx({ exitcode: 1 });
     await expect(writeGuestContext(px as any, 'n1', 105, data, { timeoutMs: 1000, pollMs: 0 }))
       .rejects.toBeInstanceOf(ProxmoxError);
+    expect(px.agentFileWrite).not.toHaveBeenCalled();
+  });
+
+  it('erro final do agent inclui a última causa', async () => {
+    const { px } = fakePx({ pingFails: Infinity });
+    await expect(writeGuestContext(px as any, 'n1', 105, data, { timeoutMs: 0, pollMs: 0 }))
+      .rejects.toThrow(/guest agent não respondeu.*agent fora/);
   });
 });

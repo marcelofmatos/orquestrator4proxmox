@@ -17,8 +17,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function waitAgent(px: ProxmoxClient, node: string, vmid: number, timeoutMs: number, pollMs: number) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    try { await px.agentPing(node, vmid); return; } catch { /* agent ainda subindo */ }
-    if (Date.now() >= deadline) throw new ProxmoxError('guest agent não respondeu');
+    let last: unknown;
+    try { await px.agentPing(node, vmid); return; } catch (e) { last = e; }
+    if (Date.now() >= deadline) {
+      throw new ProxmoxError(`guest agent não respondeu: ${last instanceof Error ? last.message : String(last)}`);
+    }
     await sleep(pollMs);
   }
 }
@@ -38,7 +41,7 @@ export async function writeGuestContext(
     throw new ProxmoxError('contexto do job excede 60 KiB (limite do guest agent)');
   }
   await waitAgent(px, node, vmid, opts.timeoutMs, opts.pollMs ?? 5000);
-  await run(px, node, vmid, ['mkdir', '-p', '-m', '0700', '/etc/o4p']);
+  await run(px, node, vmid, ['install', '-d', '-m', '0700', '/etc/o4p']);
   await px.agentFileWrite(node, vmid, '/etc/o4p/job.json', content);
   await run(px, node, vmid, ['chmod', '0600', '/etc/o4p/job.json']);
 }

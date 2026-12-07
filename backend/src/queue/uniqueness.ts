@@ -24,14 +24,23 @@ export function makeResolver(timeoutMs = 5000): ResolveFn {
   return async (host, server) => {
     const r = new Resolver({ timeout: timeoutMs, tries: 2 });
     if (server) r.setServers([server]);
+    const code = (e: unknown) => (e as NodeJS.ErrnoException).code;
+    const unavailable = (c: string | undefined) =>
+      new DnsUnavailableError(`DNS indisponível (${c}) ao consultar ${host}`);
     try {
       await r.resolve4(host);
       return true;
     } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code === 'ENOTFOUND') return false;   // NXDOMAIN: livre
-      if (code === 'ENODATA') return true;      // nome existe, só não tem A: conflito
-      throw new DnsUnavailableError(`DNS indisponível (${code}) ao consultar ${host}`);
+      if (code(e) === 'ENOTFOUND') return false;   // NXDOMAIN: livre
+      if (code(e) !== 'ENODATA') throw unavailable(code(e));
+    }
+    // NODATA no A: nome pode existir só com AAAA, ou ser negação compacta (NOERROR/NODATA p/ inexistente)
+    try {
+      await r.resolve6(host);
+      return true;
+    } catch (e) {
+      if (code(e) === 'ENODATA' || code(e) === 'ENOTFOUND') return false;
+      throw unavailable(code(e));
     }
   };
 }
