@@ -45,4 +45,9 @@ describe('renderUrl', () => {
     expect(() => renderUrl('https://x/{{job.id}}', {})).toThrow('valor ausente na URL: job.id');
     expect(() => renderUrl('https://x/{{a}}', { a: '' })).toThrow('valor ausente na URL: a');
   });
+  it('rejeita valor só de pontos (segmento . ou .. sobreviveria até com %2E)', () => {
+    expect(() => renderUrl('https://f.x/a/{{j}}', { j: '..' })).toThrow('valor inválido na URL: j');
+    expect(() => renderUrl('https://f.x/a/{{j}}', { j: '.' })).toThrow('valor inválido na URL: j');
+    expect(renderUrl('https://f.x/a/{{j}}', { j: 'a..b' })).toBe('https://f.x/a/a..b');
+  });
 });

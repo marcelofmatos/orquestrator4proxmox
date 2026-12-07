@@ -43,6 +43,9 @@ export function renderUrl(tpl: string, ctx: Ctx): string {
   return tpl.replace(PART, (_m, p: string) => {
     const v = getPath(ctx, p);
     if (v === undefined || v === null || String(v) === '') throw new Error(`valor ausente na URL: ${p}`);
-    return encodeURIComponent(String(v));
+    const enc = encodeURIComponent(String(v));
+    // '.'/'..' viram segmento de navegação mesmo codificados (%2E): o parser de URL os resolve
+    if (/^\.+$/.test(enc)) throw new Error(`valor inválido na URL: ${p}`);
+    return enc;
   });
 }
