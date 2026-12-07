@@ -22,6 +22,7 @@ const schema = z.object({
   JWT_SECRET: z.string().min(1),
   SESSION_TTL: z.string().default('8h'),
   PORT: z.string().default('8080').transform((s) => parseInt(s, 10)),
+  QUEUE_PROFILE_FILE: z.string().optional(),
 });
 
 export type Config = ReturnType<typeof loadConfig>;
@@ -47,5 +48,6 @@ export function loadConfig(env: Record<string, string | undefined> = process.env
     },
     jwtSecret: p.JWT_SECRET,
     sessionTtl: p.SESSION_TTL,
+    queueProfileFile: p.QUEUE_PROFILE_FILE || undefined,
   };
 }

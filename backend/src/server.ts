@@ -7,8 +7,15 @@ import { ProxmoxClient } from './proxmox/client.js';
 import { VmService } from './vms/service.js';
 import { authenticate as ldapAuthenticate, defaultDeps } from './auth/ldap.js';
 import { registerConsoleRoutes } from './routes/console.js';
+import { loadProfile } from './queue/profile.js';
+import { HttpQueue } from './queue/http-queue.js';
+import { QueueWorker } from './queue/worker.js';
+import { makeResolver } from './queue/uniqueness.js';
+import { writeGuestContext } from './queue/guest-context.js';
 
 const cfg = loadConfig();
+// perfil inválido com enabled: true derruba o boot (SPEC T2): fila parada em silêncio é pior
+const queueProfile = loadProfile(cfg.queueProfileFile);
 const px = new ProxmoxClient(cfg.proxmox);
 const vmService = new VmService(px, { clientTag: cfg.proxmox.clientTag, hiddenTags: cfg.proxmox.hiddenTags }, cfg.proxmox.targetStorage);
 const ldapDeps = defaultDeps(cfg.ldap);
@@ -29,6 +36,29 @@ app.setNotFoundHandler((req, reply) => {
   return reply.sendFile('index.html', frontendDir);
 });
 
+function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
+  const worker = new QueueWorker(profile, {
+    queue: new HttpQueue(profile),
+    vms: vmService,
+    writeContext: (node, vmid, data) =>
+      writeGuestContext(px, node, vmid, data, { timeoutMs: profile.vm.guest_agent_timeout_s * 1000 }),
+    resolve: makeResolver(),
+    log: (entry) => console.log(JSON.stringify({ ts: new Date().toISOString(), component: 'queue-worker', ...entry })),
+  });
+  worker.start();
+  console.log(`worker de fila ativo: template ${profile.vm.template_id}, intervalo ${profile.poll_interval_s}s`);
+  const shutdown = async () => {
+    await worker.stop();
+    await app.close();
+    process.exit(0);
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
+}
+
 app.listen({ host: '0.0.0.0', port: cfg.port })
-  .then(() => console.log(`orquestrator4proxmox v${process.env.APP_VERSION ?? 'dev'} escutando em :${cfg.port}`))
+  .then(() => {
+    console.log(`orquestrator4proxmox v${process.env.APP_VERSION ?? 'dev'} escutando em :${cfg.port}`);
+    if (queueProfile) startQueueWorker(queueProfile);
+  })
   .catch((e) => { console.error(e); process.exit(1); });

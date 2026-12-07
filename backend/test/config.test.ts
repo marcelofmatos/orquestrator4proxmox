@@ -24,6 +24,12 @@ describe('loadConfig', () => {
     expect(c.port).toBe(8080);
   });
 
+  it('QUEUE_PROFILE_FILE é opcional', () => {
+    expect(loadConfig(base).queueProfileFile).toBeUndefined();
+    expect(loadConfig({ ...base, QUEUE_PROFILE_FILE: '/etc/o4p/queue-profile.yaml' }).queueProfileFile)
+      .toBe('/etc/o4p/queue-profile.yaml');
+  });
+
   it('lança erro quando falta variável obrigatória', () => {
     expect(() => loadConfig({ ...base, JWT_SECRET: undefined })).toThrow();
   });
