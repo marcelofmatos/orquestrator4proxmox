@@ -1,4 +1,5 @@
 // src/queue/worker.ts
+import { randomUUID } from 'node:crypto';
 import type { ClusterVm } from '../proxmox/types.js';
 import type { CreateVmInput } from '../vms/service.js';
 import type { QueueProfile } from './profile.js';
@@ -103,6 +104,7 @@ export class QueueWorker {
         vm = { vmid: check.vm.vmid, node: check.vm.node };
       } else {
         await this.renewIfNeeded(job, ctx);
+        await this.report('cloning', ctx, job.id);
         vm = await this.d.vms.create(input, { cloneTimeoutMs: this.p.vm.clone_timeout_s * 1000 });
       }
     } catch (e) {
@@ -151,7 +153,8 @@ export class QueueWorker {
 
   private async report(event: ReportEvent, ctx: Ctx, jobId: string): Promise<void> {
     try {
-      await this.d.queue.report(event, ctx);
+      // event.id: um UUID por aviso, para a fila deduplicar reenvios
+      await this.d.queue.report(event, { ...ctx, event: { id: randomUUID() } });
     } catch (e) {
       this.d.log({ event: 'report_failed', job: jobId, report: event, message: (e as Error).message });
     }

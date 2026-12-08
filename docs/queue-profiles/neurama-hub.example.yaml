@@ -1,7 +1,7 @@
 # Perfil do worker de fila para o HUB Neurama (função hub-provisioning).
 # Segredos só por env: QUEUE_URL e QUEUE_TOKEN no .env da stack (nunca no arquivo).
-# Os "action" de report dependem do contrato com o dono do HUB. Enquanto não
-# fechar, deixe report vazio: o worker só cria a VM e registra no log.
+# Reports conforme o contrato do HUB (action report + command). O "ambiente_ok"
+# (fim da instalação) sai do Ansible, role provision_notify, não daqui.
 enabled: true
 poll_interval_s: 30
 http:
@@ -14,14 +14,31 @@ claim:
   empty_when: "result == null"
   map:
     id: result.jobId
-    client: result.neuName          # trocar pelo campo do slug do cliente quando confirmado
+    client: result.vmName           # o HUB identifica a VM pelo vmName
     lease.id: result.leaseId
     lease.until: result.leaseUntil
   accept_when:
     result.stage: pagamento_confirmado
-report: {}
+report:
+  cloning:
+    body:
+      action: report
+      command: begin_clone
+      jobId: "{{job.id}}"
+      leaseId: "{{job.lease.id}}"
+      eventId: "{{event.id}}"
+  created:
+    body:
+      action: report
+      command: vm_clonada
+      jobId: "{{job.id}}"
+      leaseId: "{{job.lease.id}}"
+      eventId: "{{event.id}}"
+      vmId: "{{vm.id}}"
+      vmNode: "{{vm.node}}"
+  # failed e renew: sem command definido pelo HUB ainda
 vm:
-  template_id: 901
+  template_id: 902
   plan: padrao
   tag: hub
   name: "{{job.client}}"
@@ -30,7 +47,5 @@ vm:
     dns:
       - { server: 10.10.10.2, suffix: nhw.internal }
       - { server: 10.20.20.2, suffix: imfxtech.internal }
-    # Atenção: não use public_hosts sob domínio com DNS wildcard (ex.: *.marcelomatos.dev),
-    # pois todo nome resolveria e daria conflito. Só habilite com domínio sem wildcard.
-    public_hosts: ["web.chat.{{name}}.vps.neuramatech.com"]
+    # Sem public_hosts: *.vps.neuramatech.com tem DNS wildcard, todo nome daria conflito.
 guest_context: [result.orderRef, result.vmName]

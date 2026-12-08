@@ -9,7 +9,7 @@ export interface Job {
 }
 export type JobProblem = 'invalid_job' | 'not_accepted';
 export interface ClaimResult { job: Job; problem?: JobProblem }
-export type ReportEvent = 'created' | 'failed' | 'renew';
+export type ReportEvent = 'cloning' | 'created' | 'failed' | 'renew';
 type Request = { method: string; url?: string; body?: unknown };
 
 export class QueueError extends Error {}
