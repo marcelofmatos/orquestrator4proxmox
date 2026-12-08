@@ -140,6 +140,13 @@ describe('HttpQueue.report', () => {
     expect(JSON.parse(f.calls[0].init.body as string)).toEqual({ action: 'criada', jobId: 'job-1', vmId: 105, vmNode: 'n1' });
   });
 
+  it('evento cloning configurado no perfil, com event.id no corpo', async () => {
+    const f = fakeFetch([{ body: {} }]);
+    const p = profile({ report: { cloning: { body: { command: 'begin_clone', jobId: '{{job.id}}', eventId: '{{event.id}}' } } } });
+    await new HttpQueue(p, f.fn).report('cloning', { job: { id: 'job-1' }, event: { id: 'ev-1' } });
+    expect(JSON.parse(f.calls[0].init.body as string)).toEqual({ command: 'begin_clone', jobId: 'job-1', eventId: 'ev-1' });
+  });
+
   it('evento sem config não chama a fila (T16)', async () => {
     const f = fakeFetch([]);
     await new HttpQueue(profile({ report: {} }), f.fn).report('created', {});

@@ -156,7 +156,7 @@ Exemplo: [`docs/queue-profiles/neurama-hub.example.yaml`](docs/queue-profiles/ne
 | `claim.empty_when` | — | `caminho == valor`: quando verdadeiro, a fila está vazia |
 | `claim.map` | — | `campo do Job: caminho na resposta`. `id` e `client` são obrigatórios |
 | `claim.accept_when` | — | `caminho: valor` (todos precisam bater). Item que não bate é recusado (`not_accepted`) |
-| `report.created` / `report.failed` / `report.renew` | — | Requisições opcionais, com `method`, `body` (templates `{{…}}`) e `url` (default `http.url`) |
+| `report.cloning` / `report.created` / `report.failed` / `report.renew` | — | Requisições opcionais, com `method`, `body` (templates `{{…}}`) e `url` (default `http.url`). `cloning` sai antes de pedir um clone novo (não na retentativa). Todo report tem `{{event.id}}`, um UUID novo por aviso |
 | `vm.template_id` | — | Template a clonar |
 | `vm.plan` | — | Plano do template: fixo (`padrao`) ou do pedido (`"{{job.attrs.result.plan}}"`) |
 | `vm.allowed_plans` | `[]` | Planos aceitos. Obrigatório quando `vm.plan` tem `{{…}}`. Se preenchido, vale também para o plano fixo |
@@ -217,6 +217,7 @@ sequenceDiagram
         W->>W: adia, sem report, o lease vence
     else nome livre ou retentativa do mesmo job
         opt nome livre
+            W->>Q: report cloning
             W->>P: clone do template com Notes o4p-job
         end
         W->>P: tags, plano, Notes e disco

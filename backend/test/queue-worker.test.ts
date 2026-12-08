@@ -48,8 +48,8 @@ describe('QueueWorker.process', () => {
     expect(d.writeContext).toHaveBeenCalledWith('n1', 105, {
       id: 'job-1', client: 'acme', lease: { id: 'l-1', until: '2099-01-01T00:00:00Z' }, context: { orderRef: 'ped-9' },
     });
-    expect(reports.map((r) => r.event)).toEqual(['created']);
-    expect(reports[0].ctx.vm).toEqual({ id: 105, node: 'n1', name: 'acme' });
+    expect(reports.map((r) => r.event)).toEqual(['cloning', 'created']);
+    expect(reports[1].ctx.vm).toEqual({ id: 105, node: 'n1', name: 'acme' });
   });
 
   it.each([
@@ -70,6 +70,34 @@ describe('QueueWorker.process', () => {
     expect(await new QueueWorker(profile(), d).process({ job: job({ client }) })).toBe('failed');
     expect(reports[0].ctx.error.code).toBe(code);
     expect(d.vms.findByName).not.toHaveBeenCalled();
+  });
+
+  it('clone novo: reporta cloning antes de pedir o clone, com o nome já validado', async () => {
+    const { d, reports } = deps();
+    expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('created');
+    expect(reports.map((r) => r.event)).toEqual(['cloning', 'created']);
+    expect(reports[0].ctx).toMatchObject({ job: { id: 'job-1', lease: { id: 'l-1' } }, name: 'acme' });
+    expect(reports[0].ctx.vm).toBeUndefined();
+    const report = d.queue.report as ReturnType<typeof vi.fn>;
+    const create = d.vms.create as ReturnType<typeof vi.fn>;
+    expect(report.mock.invocationCallOrder[0]).toBeLessThan(create.mock.invocationCallOrder[0]);
+  });
+
+  it('cada report leva um event.id UUID próprio', async () => {
+    const { d, reports } = deps();
+    await new QueueWorker(profile(), d).process({ job: job() });
+    const ids = reports.map((r) => r.ctx.event?.id);
+    for (const id of ids) expect(id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('retentativa não reporta cloning (a VM já existe)', async () => {
+    const vm = { vmid: 120, name: 'acme', node: 'n2', status: 'running', type: 'qemu', tags: 'cliente;fila' };
+    const { d, reports } = deps();
+    d.vms.findByName = vi.fn(async () => [vm]);
+    d.vms.getDescription = vi.fn(async () => buildJobMarker('job-1'));
+    expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('created');
+    expect(reports.map((r) => r.event)).toEqual(['created']);
   });
 
   it('retentativa do mesmo job: liga a VM existente, sem clonar (T9)', async () => {
@@ -198,13 +226,15 @@ describe('QueueWorker.process', () => {
     const { d, reports } = deps();
     d.vms.create = vi.fn(async () => { throw new Error('clone'); });
     expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('failed');
-    expect(reports[0].ctx.error.code).toBe('proxmox_failed');
+    expect(reports.map((r) => r.event)).toEqual(['cloning', 'failed']);
+    expect(reports[1].ctx.error.code).toBe('proxmox_failed');
   });
 
   it('contexto falhou = guest_context_failed e a VM fica (T14)', async () => {
     const { d, reports } = deps({ writeContext: vi.fn(async () => { throw new Error('agent'); }) });
     expect(await new QueueWorker(profile(), d).process({ job: job() })).toBe('failed');
-    expect(reports[0].ctx.error.code).toBe('guest_context_failed');
+    expect(reports.map((r) => r.event)).toEqual(['cloning', 'failed']);
+    expect(reports[1].ctx.error.code).toBe('guest_context_failed');
     expect(d.vms.create).toHaveBeenCalled();
   });
 
@@ -263,7 +293,7 @@ describe('QueueWorker.process', () => {
     const p = parseProfile({ ...raw, report: { created: (raw.report as any).created } }, env);
     const soon = new Date(NOW + 30_000).toISOString();
     await new QueueWorker(p, d).process({ job: job({ lease: { id: 'l-1', until: soon } }) });
-    expect(reports.map((r) => r.event)).toEqual(['created']);
+    expect(reports.map((r) => r.event)).not.toContain('renew');
   });
 
   describe('plano vindo do pedido (T20/T21)', () => {

@@ -57,6 +57,7 @@ const schema = z.object({
     accept_when: z.record(z.unknown()).default({}),
   }),
   report: z.object({
+    cloning: request.optional(),
     created: request.optional(),
     failed: request.optional(),
     renew: request.optional(),
