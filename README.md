@@ -102,19 +102,22 @@ de YAML mostra só arquivo e linha).
 
 - **Fases:** cada item devolvido pelo `claim` cai em uma de duas fases.
   - `create` (`claim.accept_when` bate): o fluxo de clone descrito abaixo.
-  - `ready` (`claim.ready_when` bate, e só se `accept_when` não bateu): o worker acha a VM do próprio job
-    (mesmo nome, qemu, não template, com a marca `o4p-job` do mesmo id nas Notes) e lê, pelo guest agent, a
-    marca `vm.ready_marker`. Se o conteúdo for o id do job, envia `report.ready` com `{{event.id}}` fixo por
-    job (UUID v5 de `<jobId>:ambiente_ok`, para a fila deduplicar reenvios). Marca ausente, ilegível ou com
-    outro conteúdo = `ready_pending`: adia, sem report, e o lease vence. VM inexistente ou de outro job =
-    `failed` com `vm_missing`.
+  - `ready` (`claim.ready_when` bate, e só se `accept_when` não bateu): o nome passa pela mesma validação
+    do `create` (`name_pattern` e `reserved_names`, senão `invalid_name`/`reserved_name`). Depois o worker
+    acha a VM do próprio job (exatamente uma VM com o nome, qemu, não template, com a marca `o4p-job` do
+    mesmo id nas Notes) e lê, pelo guest agent, a marca `vm.ready_marker`. Se o conteúdo for o id do job,
+    envia `report.ready` com `{{event.id}}` fixo por job (UUID v5 de `<jobId>:ambiente_ok`, para a fila
+    deduplicar reenvios). Se esse report falhar, loga `report_failed` e adia (sem drenar). Marca ausente,
+    ilegível ou com outro conteúdo = `ready_pending`: adia, sem report, e o lease vence. Erro do Proxmox ao
+    procurar a VM também adia (`job_deferred`), sem report. Qualquer outro caso (nenhuma ou mais de uma VM
+    com o nome, template, não qemu, ou marca de outro job) = `failed` com `vm_missing`.
 
   Por que a confirmação sai do o4p: a fila só aceita o aviso com um lease **vigente**, e quem tem lease é
   quem fez o claim. O Ansible, no fim do onboarding, só grava em `/etc/o4p/ready` o id do job, e o o4p faz o
   claim, vê a marca e confirma com o lease desse claim. Sem `ready_when` (default `{}`) a fase fica desligada.
 - **Polling:** `claim` a cada `poll_interval_s`, um pedido por vez, backoff exponencial em erro. Depois de
-  `created` ou de um `ready` confirmado o worker drena a fila sem esperar. Depois de `failed` espera `poll_interval_s`, para uma fila
-  envenenada não girar quente.
+  `created` ou de um `ready` confirmado o worker drena a fila sem esperar. Depois de `failed` espera
+  `poll_interval_s`, para uma fila envenenada não girar quente.
 - **Configuração da VM:** template e tag vêm só do perfil. O plano é fixo no perfil **ou** vem do pedido
   (`{{…}}`), sempre limitado a `vm.allowed_plans` (o plano fixo também é limitado pela lista, quando ela
   existe). O nome vem do pedido (`vm.name`), validado por `name_pattern` e `reserved_names`.
@@ -170,7 +173,7 @@ Exemplo: [`docs/queue-profiles/neurama-hub.example.yaml`](docs/queue-profiles/ne
 | `claim.map` | — | `campo do Job: caminho na resposta`. `id` e `client` são obrigatórios |
 | `claim.accept_when` | — | `caminho: valor` (todos precisam bater). Item que bate vai para a fase `create`. Item que não bate nem aqui nem em `ready_when` é recusado (`not_accepted`) |
 | `claim.ready_when` | `{}` | Mesmo formato de `accept_when`. Item que bate vai para a fase `ready`. Vazio = fase desligada |
-| `report.cloning` / `report.created` / `report.failed` / `report.renew` | — | Requisições opcionais, com `method`, `body` (templates `{{…}}`) e `url` (default `http.url`). `cloning` sai antes de pedir um clone novo (não na retentativa). Todo report tem `{{event.id}}`, um UUID novo por aviso |
+| `report.cloning` / `report.created` / `report.failed` / `report.renew` | — | Requisições opcionais, com `method`, `body` (templates `{{…}}`) e `url` (default `http.url`). `cloning` sai antes de pedir um clone novo (não na retentativa). Todo report tem `{{event.id}}`, um UUID novo por aviso (exceto `ready`, ver abaixo) |
 | `report.ready` | — | Requisição da fase `ready`, no mesmo formato. Obrigatória quando `claim.ready_when` está definido. Aqui `{{event.id}}` é fixo por job (UUID v5 de `<jobId>:ambiente_ok`) |
 | `vm.template_id` | — | Template a clonar |
 | `vm.plan` | — | Plano do template: fixo (`padrao`) ou do pedido (`"{{job.attrs.result.plan}}"`) |
@@ -205,7 +208,7 @@ flowchart LR
     vm["VM do job<br/>/etc/o4p/job.json<br/>/etc/o4p/ready"]
     ans["Ansible<br/>onboarding"]
 
-    w -->|"HTTPS + token<br/>claim, report created e ready"| Q
+    w -->|"HTTPS + token<br/>claim e reports"| Q
     uniq -->|"DNS"| dns
     vs -->|"HTTPS API token"| pve
     vs -->|"guest agent: grava job.json"| vm
@@ -230,7 +233,7 @@ sequenceDiagram
     W->>W: map, accept_when ou ready_when e valida o nome
     alt fase ready
         W->>P: acha a VM do job pelo nome e pela marca o4p-job
-        alt VM ausente ou de outro job
+        alt nenhuma ou mais de uma VM, template, nao qemu ou marca de outro job
             W->>Q: report failed vm_missing
         else Proxmox sem resposta
             W->>W: adia, sem report, o lease vence
@@ -238,7 +241,7 @@ sequenceDiagram
             W->>V: le /etc/o4p/ready pelo guest agent
             alt conteudo igual ao id do job
                 W->>Q: report ready com event.id fixo por job
-            else marca ausente ou diferente
+            else marca ausente, ilegivel ou diferente
                 W->>W: ready_pending, adia sem report
             end
         end
