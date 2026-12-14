@@ -1,5 +1,5 @@
 // src/queue/worker.ts
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { ClusterVm } from '../proxmox/types.js';
 import type { CreateVmInput } from '../vms/service.js';
 import type { QueueProfile } from './profile.js';
@@ -7,7 +7,7 @@ import type { ClaimResult, Job, ReportEvent } from './http-queue.js';
 import type { GuestContext } from './guest-context.js';
 import { getPath, renderText, type Ctx } from './template.js';
 import { checkName, type NameCheck, type NameLookup, type ResolveFn } from './uniqueness.js';
-import { buildJobMarker } from './job-marker.js';
+import { buildJobMarker, readJobMarkerId } from './job-marker.js';
 
 export interface WorkerDeps {
   queue: { claim(): Promise<ClaimResult | null>; report(event: ReportEvent, ctx: Ctx): Promise<void> };
@@ -17,13 +17,26 @@ export interface WorkerDeps {
     ensureRunning(vm: ClusterVm): Promise<void>;
   };
   writeContext(node: string, vmid: number, data: GuestContext): Promise<void>;
+  readGuestFile(node: string, vmid: number, file: string): Promise<string>;
   resolve: ResolveFn;
   log(entry: Record<string, unknown>): void;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
 
-export type Outcome = 'empty' | 'created' | 'failed' | 'deferred';
+export type Outcome = 'empty' | 'created' | 'notified' | 'failed' | 'deferred';
+
+// namespace do to_uuid do Ansible: o mesmo job gera o mesmo event.id dos dois lados
+export const AMBIENTE_OK_NS = '361e6d51-faec-444a-9079-341386da8e2e';
+
+/** UUID v5 (RFC 4122, SHA-1). */
+export function uuidv5(namespace: string, name: string): string {
+  const h = createHash('sha1').update(Buffer.from(namespace.replace(/-/g, ''), 'hex')).update(name, 'utf8').digest();
+  h[6] = (h[6] & 0x0f) | 0x50;
+  h[8] = (h[8] & 0x3f) | 0x80;
+  const x = h.subarray(0, 16).toString('hex');
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+}
 
 const RENEW_MARGIN_MS = 60_000;
 // Notes de VM no Proxmox aceitam até 8 KiB
@@ -52,7 +65,7 @@ export class QueueWorker {
     return claimed ? this.process(claimed) : 'empty';
   }
 
-  async process({ job, problem }: ClaimResult): Promise<Outcome> {
+  async process({ job, problem, phase }: ClaimResult): Promise<Outcome> {
     const ctx: Ctx = { job, name: '' };
     let logName: string | undefined; // só o nome já validado vai para o log
     const fail = async (code: string): Promise<Outcome> => {
@@ -67,6 +80,7 @@ export class QueueWorker {
     if (!this.p.vm.name_pattern.test(name)) return fail('invalid_name');
     logName = name;
     if (this.p.vm.reserved_names.includes(name.toLowerCase())) return fail('reserved_name');
+    if (phase === 'ready') return this.ready(job, name, ctx, fail);
     const plan = this.resolvePlan(ctx);
     if (plan === null) return fail('invalid_plan');
     const extra = this.contextValues(job);
@@ -127,6 +141,40 @@ export class QueueWorker {
     return 'created';
   }
 
+  /** Fase ready: a VM do job tem a marca do Ansible = avisa a fila com o lease deste claim. */
+  private async ready(job: Job, name: string, ctx: Ctx, fail: (code: string) => Promise<Outcome>): Promise<Outcome> {
+    let vm: ClusterVm | undefined;
+    try {
+      const same = await this.d.vms.findByName(name);
+      vm = same.length === 1 && same[0].type === 'qemu' && same[0].template !== 1 ? same[0] : undefined;
+      if (vm && readJobMarkerId(await this.d.vms.getDescription(vm)) !== job.id) vm = undefined;
+    } catch (e) {
+      // Proxmox sem resposta: adia como no create (sem report, o lease vence)
+      this.d.log({ event: 'job_deferred', job: job.id, name, reason: (e as Error).message });
+      return 'deferred';
+    }
+    if (!vm) return fail('vm_missing');
+
+    let reason: string | undefined;
+    try {
+      const marker = await this.d.readGuestFile(vm.node, vm.vmid, this.p.vm.ready_marker);
+      if (marker.trim() !== job.id) reason = 'marker_mismatch';
+    } catch {
+      // a mensagem do erro pode trazer URL do Proxmox: só o motivo genérico vai ao log
+      reason = 'marker_unreadable';
+    }
+    if (reason) {
+      // sem report: o lease vence e o item volta no próximo claim
+      this.d.log({ event: 'ready_pending', job: job.id, name, reason });
+      return 'deferred';
+    }
+
+    ctx.vm = { id: vm.vmid, node: vm.node, name };
+    if (!(await this.report('ready', ctx, job.id, uuidv5(AMBIENTE_OK_NS, `${job.id}:ambiente_ok`)))) return 'deferred';
+    this.d.log({ event: 'ready_notified', job: job.id, name, vmid: vm.vmid });
+    return 'notified';
+  }
+
   /**
    * Plano fixo ou do pedido (SPEC R2/R3). undefined = perfil sem plano (template decide);
    * null = inválido (vazio ou fora de allowed_plans, que também limita o plano fixo).
@@ -151,12 +199,15 @@ export class QueueWorker {
     return out;
   }
 
-  private async report(event: ReportEvent, ctx: Ctx, jobId: string): Promise<void> {
+  /** false = a fila não recebeu (já logado). */
+  private async report(event: ReportEvent, ctx: Ctx, jobId: string, eventId: string = randomUUID()): Promise<boolean> {
     try {
-      // event.id: um UUID por aviso, para a fila deduplicar reenvios
-      await this.d.queue.report(event, { ...ctx, event: { id: randomUUID() } });
+      // event.id: aleatório por aviso; no ready é fixo por job (reenvio do mesmo aviso = mesmo id, a fila deduplica)
+      await this.d.queue.report(event, { ...ctx, event: { id: eventId } });
+      return true;
     } catch (e) {
       this.d.log({ event: 'report_failed', job: jobId, report: event, message: (e as Error).message });
+      return false;
     }
   }
 
@@ -189,8 +240,8 @@ export class QueueWorker {
       try {
         const out = await this.tick();
         delay = base;
-        // só created drena sem esperar: failed em série (fila envenenada, Proxmox fora) não gira quente
-        if (out === 'created') continue;
+        // só created/notified drenam sem esperar: failed em série (fila envenenada, Proxmox fora) não gira quente
+        if (out === 'created' || out === 'notified') continue;
       } catch (e) {
         delay = Math.min(delay * 2, max);
         this.d.log({ event: 'poll_error', message: (e as Error).message, retry_in_s: delay / 1000 });

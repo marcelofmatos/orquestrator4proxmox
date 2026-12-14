@@ -55,12 +55,15 @@ const schema = z.object({
       'lease.until': z.string().optional(),
     }),
     accept_when: z.record(z.unknown()).default({}),
+    // mesmo formato de accept_when; vazio = fase ready desligada
+    ready_when: z.record(z.unknown()).default({}),
   }),
   report: z.object({
     cloning: request.optional(),
     created: request.optional(),
     failed: request.optional(),
     renew: request.optional(),
+    ready: request.optional(),
   }).default({}),
   vm: z.object({
     template_id: z.number().int().positive(),
@@ -76,6 +79,8 @@ const schema = z.object({
     guest_agent_timeout_s: z.number().int().positive().default(300),
     // clone completo de disco grande passa fácil dos 120 s da rota HTTP
     clone_timeout_s: z.number().int().positive().default(900),
+    // o Ansible grava aqui o id do job quando o onboarding termina
+    ready_marker: z.string().refine((s) => s.startsWith('/'), 'use um caminho absoluto').default('/etc/o4p/ready'),
     unique_check: z.object({
       dns: z.array(z.object({ server: z.string().ip(), suffix: z.string().min(1) })).default([]),
       public_hosts: z.array(z.string()).default([]),
@@ -91,6 +96,9 @@ const schema = z.object({
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['guest_context'], message: `chave '${key}' repetida` });
     }
     seen.add(key);
+  }
+  if (Object.keys(p.claim.ready_when).length > 0 && !p.report.ready) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['report', 'ready'], message: 'obrigatório quando claim.ready_when está definido' });
   }
   // plano vindo do pedido só dentro de uma lista fechada (SPEC R2, T22)
   if (p.vm.plan?.includes('{{') && p.vm.allowed_plans.length === 0) {

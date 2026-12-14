@@ -71,6 +71,14 @@ describe('ProxmoxClient agent', () => {
     expect(body.get('file')).toBe('/etc/o4p/job.json');
     expect(body.get('content')).toBe('{"a":1}');
   });
+  it('agentFileRead lê pelo endpoint do agent com o caminho codificado', async () => {
+    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ data: { content: 'job-1\n' } }), { status: 200 }));
+    const r = await new ProxmoxClient(agentCfg, fetchFn as any).agentFileRead('n1', 105, '/etc/o4p/ready');
+    const [url, init] = fetchFn.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('https://pve:8006/api2/json/nodes/n1/qemu/105/agent/file-read?file=%2Fetc%2Fo4p%2Fready');
+    expect(init.method).toBe('GET');
+    expect(r).toEqual({ content: 'job-1\n' });
+  });
   it('agentPing chama o endpoint de ping', async () => {
     const fetchFn = vi.fn(async () => new Response(JSON.stringify({ data: null }), { status: 200 }));
     await new ProxmoxClient(agentCfg, fetchFn as any).agentPing('n1', 105);

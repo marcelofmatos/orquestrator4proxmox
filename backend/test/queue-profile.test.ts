@@ -64,6 +64,39 @@ describe('parseProfile', () => {
   });
 });
 
+describe('parseProfile — fase ready (ambiente_ok)', () => {
+  const ready = { body: { command: 'ambiente_ok', leaseId: '{{job.lease.id}}', eventId: '{{event.id}}' } };
+
+  it('sem os campos novos: fase desligada e marca no caminho padrão', () => {
+    const p = profile();
+    expect(p.claim.ready_when).toEqual({});
+    expect(p.report.ready).toBeUndefined();
+    expect(p.vm.ready_marker).toBe('/etc/o4p/ready');
+  });
+
+  it('aceita ready_when, report.ready e ready_marker', () => {
+    const raw = rawProfile();
+    const p = profile({
+      claim: { ...(raw.claim as object), ready_when: { 'result.stage': 'vm_clonada' } },
+      report: { ...(raw.report as object), ready },
+      vm: { ...(raw.vm as object), ready_marker: '/var/lib/o4p/pronto' },
+    });
+    expect(p.claim.ready_when).toEqual({ 'result.stage': 'vm_clonada' });
+    expect(p.report.ready).toMatchObject({ method: 'POST', body: ready.body });
+    expect(p.vm.ready_marker).toBe('/var/lib/o4p/pronto');
+  });
+
+  it('ready_when sem report.ready derruba', () => {
+    const claim = { ...(rawProfile().claim as object), ready_when: { 'result.stage': 'vm_clonada' } };
+    expect(() => profile({ claim })).toThrow(/report\.ready/);
+  });
+
+  it('ready_marker relativo derruba', () => {
+    const vm = { ...(rawProfile().vm as object), ready_marker: 'etc/o4p/ready' };
+    expect(() => profile({ vm })).toThrow(/vm\.ready_marker/);
+  });
+});
+
 describe('parseProfile — robustez', () => {
   it('url inválida diz o formato sem ecoar o valor', () => {
     const http = { ...(rawProfile().http as object), url: 'nao-url' };

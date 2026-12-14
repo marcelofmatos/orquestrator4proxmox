@@ -35,7 +35,7 @@ describe('HttpQueue.claim', () => {
     const f = fakeFetch([{ body: resp }]);
     expect(await new HttpQueue(profile(), f.fn).claim()).toEqual({
       job: { id: 'job-1', client: 'acme', lease: { id: 'l-1', until: '2099-01-01T00:00:00Z' }, attrs: resp },
-      problem: undefined,
+      phase: 'create',
     });
   });
 
@@ -47,6 +47,41 @@ describe('HttpQueue.claim', () => {
   it('accept_when que não bate = not_accepted (T8)', async () => {
     const f = fakeFetch([{ body: claimResponse({ stage: 'aguardando' }) }]);
     expect((await new HttpQueue(profile(), f.fn).claim())?.problem).toBe('not_accepted');
+  });
+
+  describe('fase ready (R2)', () => {
+    const readyProfile = () => {
+      const raw = rawProfile();
+      return profile({
+        claim: { ...(raw.claim as object), ready_when: { 'result.stage': 'vm_clonada' } },
+        report: { ...(raw.report as object), ready: { body: { command: 'ambiente_ok' } } },
+      });
+    };
+
+    it('accept_when casa = fase create', async () => {
+      const f = fakeFetch([{ body: claimResponse() }]);
+      expect(await new HttpQueue(readyProfile(), f.fn).claim()).toEqual(expect.objectContaining({ phase: 'create' }));
+    });
+
+    it('ready_when casa = fase ready', async () => {
+      const f = fakeFetch([{ body: claimResponse({ stage: 'vm_clonada' }) }]);
+      expect(await new HttpQueue(readyProfile(), f.fn).claim()).toEqual(expect.objectContaining({ phase: 'ready' }));
+    });
+
+    it('nenhum casa = not_accepted', async () => {
+      const f = fakeFetch([{ body: claimResponse({ stage: 'aguardando' }) }]);
+      expect((await new HttpQueue(readyProfile(), f.fn).claim())?.problem).toBe('not_accepted');
+    });
+
+    it('job inválido continua invalid_job mesmo casando ready_when', async () => {
+      const f = fakeFetch([{ body: claimResponse({ stage: 'vm_clonada', cliente: null }) }]);
+      expect((await new HttpQueue(readyProfile(), f.fn).claim())?.problem).toBe('invalid_job');
+    });
+
+    it('sem ready_when, vm_clonada continua not_accepted (perfil antigo)', async () => {
+      const f = fakeFetch([{ body: claimResponse({ stage: 'vm_clonada' }) }]);
+      expect((await new HttpQueue(profile(), f.fn).claim())?.problem).toBe('not_accepted');
+    });
   });
 
   it('HTTP != 2xx lança QueueError', async () => {

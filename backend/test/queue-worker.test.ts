@@ -1,6 +1,6 @@
 // test/queue-worker.test.ts
 import { describe, it, expect, vi } from 'vitest';
-import { QueueWorker, type WorkerDeps } from '../src/queue/worker.js';
+import { AMBIENTE_OK_NS, QueueWorker, uuidv5, type WorkerDeps } from '../src/queue/worker.js';
 import { HttpQueue, type Job } from '../src/queue/http-queue.js';
 import { DnsUnavailableError } from '../src/queue/uniqueness.js';
 import { buildJobMarker } from '../src/queue/job-marker.js';
@@ -25,6 +25,7 @@ function deps(over: Partial<WorkerDeps> = {}) {
       configureClone: vi.fn(async () => {}),
     },
     writeContext: vi.fn(async () => {}),
+    readGuestFile: vi.fn(async () => { throw new Error('arquivo ausente'); }),
     resolve: vi.fn(async () => false),
     log: (e) => { logs.push(e); },
     now: () => NOW,
@@ -325,6 +326,132 @@ describe('QueueWorker.process', () => {
   });
 });
 
+describe('QueueWorker fase ready (R3)', () => {
+  const JOB = 'cb9711a4-7246-485b-8bb9-00d3fc029bbf';
+  const EVENT_ID = 'a4222339-8a31-51fc-9503-9f30334a051b';
+  const vm = { vmid: 120, name: 'acme', node: 'n2', status: 'running', type: 'qemu' };
+  const readyProfile = () => {
+    const raw = rawProfile();
+    return profile({
+      claim: { ...(raw.claim as object), ready_when: { 'result.stage': 'vm_clonada' } },
+      report: { ...(raw.report as object), ready: { body: { command: 'ambiente_ok', eventId: '{{event.id}}' } } },
+    });
+  };
+  const readyJob = () => job({ id: JOB, attrs: claimResponse({ jobId: JOB, stage: 'vm_clonada' }) });
+  function readyDeps(marker: string | Error = `${JOB}\n`) {
+    const r = deps();
+    r.d.vms.findByName = vi.fn(async () => [vm]);
+    r.d.vms.getDescription = vi.fn(async () => buildJobMarker(JOB));
+    r.d.readGuestFile = vi.fn(async () => { if (marker instanceof Error) throw marker; return marker; });
+    return r;
+  }
+  const run = (d: WorkerDeps) => new QueueWorker(readyProfile(), d).process({ job: readyJob(), phase: 'ready' });
+
+  it('marca igual ao job: envia ready com event.id fixo e a VM no contexto', async () => {
+    const { d, reports, logs } = readyDeps();
+    expect(await run(d)).toBe('notified');
+    expect(d.readGuestFile).toHaveBeenCalledWith('n2', 120, '/etc/o4p/ready');
+    expect(reports).toHaveLength(1);
+    expect(reports[0].event).toBe('ready');
+    expect(reports[0].ctx.event).toEqual({ id: EVENT_ID });
+    expect(reports[0].ctx.vm).toEqual({ id: 120, node: 'n2', name: 'acme' });
+    expect(logs).toContainEqual({ event: 'ready_notified', job: JOB, name: 'acme', vmid: 120 });
+    expect(d.vms.create).not.toHaveBeenCalled();
+    expect(d.writeContext).not.toHaveBeenCalled();
+  });
+
+  it('event.id é o mesmo em toda tentativa do job', async () => {
+    const a = readyDeps();
+    const b = readyDeps();
+    await run(a.d);
+    await run(b.d);
+    expect(a.reports[0].ctx.event.id).toBe(b.reports[0].ctx.event.id);
+  });
+
+  it('usa o ready_marker do perfil', async () => {
+    const { d } = readyDeps();
+    const raw = rawProfile();
+    const p = profile({
+      claim: { ...(raw.claim as object), ready_when: { 'result.stage': 'vm_clonada' } },
+      report: { ...(raw.report as object), ready: { body: {} } },
+      vm: { ...(raw.vm as object), ready_marker: '/var/lib/o4p/pronto' },
+    });
+    await new QueueWorker(p, d).process({ job: readyJob(), phase: 'ready' });
+    expect(d.readGuestFile).toHaveBeenCalledWith('n2', 120, '/var/lib/o4p/pronto');
+  });
+
+  it.each([
+    ['marca ausente', new Error('arquivo ausente'), 'marker_unreadable'],
+    ['marca de outro job', 'outro-job\n', 'marker_mismatch'],
+    ['marca vazia', '', 'marker_mismatch'],
+  ])('%s: ready_pending e deferred, sem report', async (_t, marker, reason) => {
+    const { d, reports, logs } = readyDeps(marker);
+    expect(await run(d)).toBe('deferred');
+    expect(reports).toEqual([]);
+    expect(logs.find((l) => l.event === 'ready_pending')).toMatchObject({ job: JOB, name: 'acme', reason });
+    expect(logs.some((l) => l.event === 'job_failed')).toBe(false);
+  });
+
+  it('erro de leitura não leva a mensagem bruta ao log', async () => {
+    const { d, logs } = readyDeps(new Error('falhou em https://pve:8006/api2 token=x'));
+    await run(d);
+    expect(JSON.stringify(logs)).not.toContain('token=x');
+  });
+
+  it.each([
+    ['nenhuma VM', []],
+    ['duas VMs', [vm, { ...vm, vmid: 121 }]],
+    ['template', [{ ...vm, template: 1 }]],
+    ['container', [{ ...vm, type: 'lxc' }]],
+  ])('%s com o nome = vm_missing', async (_t, found) => {
+    const { d, reports } = readyDeps();
+    d.vms.findByName = vi.fn(async () => found as any);
+    expect(await run(d)).toBe('failed');
+    expect(reports.map((r) => [r.event, r.ctx.error?.code])).toEqual([['failed', 'vm_missing']]);
+    expect(d.readGuestFile).not.toHaveBeenCalled();
+  });
+
+  it.each(['findByName', 'getDescription'] as const)('Proxmox fora no %s adia sem report (como no create)', async (fn) => {
+    const { d, reports, logs } = readyDeps();
+    d.vms[fn] = vi.fn(async () => { throw new Error('erro proxmox 500'); });
+    expect(await run(d)).toBe('deferred');
+    expect(reports).toEqual([]);
+    expect(d.readGuestFile).not.toHaveBeenCalled();
+    expect(logs).toContainEqual({ event: 'job_deferred', job: JOB, name: 'acme', reason: 'erro proxmox 500' });
+  });
+
+  it('VM de outro job = vm_missing', async () => {
+    const { d, reports } = readyDeps();
+    d.vms.getDescription = vi.fn(async () => buildJobMarker('outro-job'));
+    expect(await run(d)).toBe('failed');
+    expect(reports[0].ctx.error.code).toBe('vm_missing');
+    expect(d.readGuestFile).not.toHaveBeenCalled();
+  });
+
+  it('nome inválido falha como no fluxo atual', async () => {
+    const { d, reports } = readyDeps();
+    const j = { ...readyJob(), client: 'Acme_1' };
+    expect(await new QueueWorker(readyProfile(), d).process({ job: j, phase: 'ready' })).toBe('failed');
+    expect(reports[0].ctx.error.code).toBe('invalid_name');
+    expect(d.vms.findByName).not.toHaveBeenCalled();
+  });
+
+  it('falha ao reportar ready: report_failed e deferred', async () => {
+    const { d, logs } = readyDeps();
+    d.queue.report = vi.fn(async () => { throw new Error('HTTP 409'); });
+    expect(await run(d)).toBe('deferred');
+    expect(logs).toContainEqual({ event: 'report_failed', job: JOB, report: 'ready', message: 'HTTP 409' });
+    expect(logs.some((l) => l.event === 'ready_notified')).toBe(false);
+  });
+});
+
+describe('uuidv5', () => {
+  it('vetor do Ansible (to_uuid)', () => {
+    expect(uuidv5(AMBIENTE_OK_NS, 'cb9711a4-7246-485b-8bb9-00d3fc029bbf:ambiente_ok'))
+      .toBe('a4222339-8a31-51fc-9503-9f30334a051b');
+  });
+});
+
 describe('QueueWorker com HttpQueue real (genericidade e logs)', () => {
   function fetchSeq(bodies: unknown[]) {
     const calls: Array<{ url: string; body?: string }> = [];
@@ -415,6 +542,31 @@ describe('QueueWorker laço (T3/T15)', () => {
     let finish!: () => void;
     const finished = new Promise<void>((r) => { finish = r; });
     const w = new QueueWorker(profile(), {
+      ...d,
+      sleep: async () => { claimsAtFirstSleep = calls; void w.stop(); finish(); },
+    });
+    w.start();
+    await finished;
+    await w.stop();
+    expect(claimsAtFirstSleep).toBe(2);
+  });
+
+  it('após notified busca o próximo sem pausa (drena a fila)', async () => {
+    const { d } = deps();
+    d.vms.findByName = vi.fn(async () => [{ vmid: 120, name: 'acme', node: 'n2', status: 'running', type: 'qemu' }]);
+    d.vms.getDescription = vi.fn(async () => buildJobMarker('job-1'));
+    d.readGuestFile = vi.fn(async () => 'job-1');
+    let calls = 0;
+    d.queue.claim = vi.fn(async () => (++calls === 1 ? { job: job(), phase: 'ready' as const } : null));
+    let claimsAtFirstSleep = -1;
+    let finish!: () => void;
+    const finished = new Promise<void>((r) => { finish = r; });
+    const raw = rawProfile();
+    const p = profile({
+      claim: { ...(raw.claim as object), ready_when: { 'result.stage': 'vm_clonada' } },
+      report: { ...(raw.report as object), ready: { body: {} } },
+    });
+    const w = new QueueWorker(p, {
       ...d,
       sleep: async () => { claimsAtFirstSleep = calls; void w.stop(); finish(); },
     });

@@ -1,7 +1,9 @@
 # Perfil do worker de fila para o HUB Neurama (função hub-provisioning).
 # Segredos só por env: QUEUE_URL e QUEUE_TOKEN no .env da stack (nunca no arquivo).
 # Reports conforme o contrato do HUB (action report + command). O "ambiente_ok"
-# (fim da instalação) sai do Ansible, role provision_notify, não daqui.
+# (fim da instalação) sai daqui, na fase ready (o4p >= 1.8.0): o HUB só aceita com o
+# lease vigente de um claim. O Ansible (role provision_notify) só grava o id do job em
+# /etc/o4p/ready, e o o4p confirma quando lê essa marca na VM do job.
 enabled: true
 poll_interval_s: 30
 http:
@@ -19,6 +21,8 @@ claim:
     lease.until: result.leaseUntil
   accept_when:
     result.stage: pagamento_confirmado
+  ready_when:                       # VM já clonada: espera a marca do Ansible
+    result.stage: vm_clonada
 report:
   cloning:
     body:
@@ -36,6 +40,13 @@ report:
       eventId: "{{event.id}}"
       vmId: "{{vm.id}}"
       vmNode: "{{vm.node}}"
+  ready:                            # event.id fixo por job (UUID v5 de <jobId>:ambiente_ok)
+    body:
+      action: report
+      command: ambiente_ok
+      jobId: "{{job.id}}"
+      leaseId: "{{job.lease.id}}"
+      eventId: "{{event.id}}"
   # failed e renew: sem command definido pelo HUB ainda
 vm:
   template_id: 902

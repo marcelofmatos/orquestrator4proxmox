@@ -76,4 +76,9 @@ export class ProxmoxClient {
   agentFileWrite(node: string, vmid: number, file: string, content: string): Promise<unknown> {
     return this.post(`/nodes/${node}/qemu/${vmid}/agent/file-write`, { file, content });
   }
+
+  /** Lê um arquivo do guest pela API do agent (lança se ausente ou agent fora). */
+  agentFileRead(node: string, vmid: number, file: string): Promise<{ content: string; truncated?: boolean }> {
+    return this.get(`/nodes/${node}/qemu/${vmid}/agent/file-read?file=${encodeURIComponent(file)}`);
+  }
 }
