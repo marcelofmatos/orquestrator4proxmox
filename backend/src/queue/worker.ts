@@ -202,7 +202,7 @@ export class QueueWorker {
   /** false = a fila não recebeu (já logado). */
   private async report(event: ReportEvent, ctx: Ctx, jobId: string, eventId: string = randomUUID()): Promise<boolean> {
     try {
-      // event.id: um UUID por aviso, para a fila deduplicar reenvios
+      // event.id: aleatório por aviso; no ready é fixo por job (reenvio do mesmo aviso = mesmo id, a fila deduplica)
       await this.d.queue.report(event, { ...ctx, event: { id: eventId } });
       return true;
     } catch (e) {

@@ -381,14 +381,14 @@ describe('QueueWorker fase ready (R3)', () => {
   });
 
   it.each([
-    ['marca ausente', new Error('arquivo ausente')],
-    ['marca de outro job', 'outro-job\n'],
-    ['marca vazia', ''],
-  ])('%s: ready_pending e deferred, sem report', async (_t, marker) => {
+    ['marca ausente', new Error('arquivo ausente'), 'marker_unreadable'],
+    ['marca de outro job', 'outro-job\n', 'marker_mismatch'],
+    ['marca vazia', '', 'marker_mismatch'],
+  ])('%s: ready_pending e deferred, sem report', async (_t, marker, reason) => {
     const { d, reports, logs } = readyDeps(marker);
     expect(await run(d)).toBe('deferred');
     expect(reports).toEqual([]);
-    expect(logs.find((l) => l.event === 'ready_pending')).toMatchObject({ job: JOB, name: 'acme' });
+    expect(logs.find((l) => l.event === 'ready_pending')).toMatchObject({ job: JOB, name: 'acme', reason });
     expect(logs.some((l) => l.event === 'job_failed')).toBe(false);
   });
 
