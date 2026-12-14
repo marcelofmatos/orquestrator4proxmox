@@ -45,3 +45,8 @@ export async function writeGuestContext(
   await px.agentFileWrite(node, vmid, '/etc/o4p/job.json', content);
   await run(px, node, vmid, ['chmod', '0600', '/etc/o4p/job.json']);
 }
+
+/** Conteúdo de um arquivo do guest (fase ready lê a marca do Ansible). */
+export async function readGuestFile(px: ProxmoxClient, node: string, vmid: number, file: string): Promise<string> {
+  return (await px.agentFileRead(node, vmid, file)).content;
+}

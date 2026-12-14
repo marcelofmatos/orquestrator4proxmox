@@ -8,8 +8,10 @@ export interface Job {
   attrs: unknown;
 }
 export type JobProblem = 'invalid_job' | 'not_accepted';
-export interface ClaimResult { job: Job; problem?: JobProblem }
-export type ReportEvent = 'cloning' | 'created' | 'failed' | 'renew';
+export type Phase = 'create' | 'ready';
+/** Sem phase = create. */
+export interface ClaimResult { job: Job; problem?: JobProblem; phase?: Phase }
+export type ReportEvent = 'cloning' | 'created' | 'failed' | 'renew' | 'ready';
 type Request = { method: string; url?: string; body?: unknown };
 
 export class QueueError extends Error {}
@@ -64,8 +66,11 @@ export class HttpQueue {
       attrs: resp,
     };
     if (!job.id || !job.client) return { job, problem: 'invalid_job' };
-    const accepted = Object.entries(this.p.claim.accept_when).every(([k, v]) => getPath(resp, k) === v);
-    return { job, problem: accepted ? undefined : 'not_accepted' };
+    const matches = (when: Record<string, unknown>) => Object.entries(when).every(([k, v]) => getPath(resp, k) === v);
+    if (matches(this.p.claim.accept_when)) return { job, phase: 'create' };
+    const ready = this.p.claim.ready_when;
+    if (Object.keys(ready).length > 0 && matches(ready)) return { job, phase: 'ready' };
+    return { job, problem: 'not_accepted' };
   }
 
   async report(event: ReportEvent, ctx: Ctx): Promise<void> {

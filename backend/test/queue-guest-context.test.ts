@@ -1,6 +1,6 @@
 // test/queue-guest-context.test.ts
 import { describe, it, expect, vi } from 'vitest';
-import { writeGuestContext } from '../src/queue/guest-context.js';
+import { readGuestFile, writeGuestContext } from '../src/queue/guest-context.js';
 import { ProxmoxError } from '../src/errors.js';
 
 function fakePx(opts: { pingFails?: number; exitcode?: number } = {}) {
@@ -56,5 +56,18 @@ describe('writeGuestContext (SPEC R6)', () => {
     const { px } = fakePx({ pingFails: Infinity });
     await expect(writeGuestContext(px as any, 'n1', 105, data, { timeoutMs: 0, pollMs: 0 }))
       .rejects.toThrow(/guest agent não respondeu.*agent fora/);
+  });
+});
+
+describe('readGuestFile (fase ready)', () => {
+  it('devolve o conteúdo lido pelo agent', async () => {
+    const px = { agentFileRead: vi.fn(async () => ({ content: 'job-1\n' })) };
+    expect(await readGuestFile(px as any, 'n1', 105, '/etc/o4p/ready')).toBe('job-1\n');
+    expect(px.agentFileRead).toHaveBeenCalledWith('n1', 105, '/etc/o4p/ready');
+  });
+
+  it('erro do agent (arquivo ausente, agent fora) é repassado', async () => {
+    const px = { agentFileRead: vi.fn(async () => { throw new ProxmoxError('erro proxmox 500'); }) };
+    await expect(readGuestFile(px as any, 'n1', 105, '/etc/o4p/ready')).rejects.toBeInstanceOf(ProxmoxError);
   });
 });

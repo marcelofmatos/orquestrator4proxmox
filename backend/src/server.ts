@@ -11,7 +11,7 @@ import { loadProfile } from './queue/profile.js';
 import { HttpQueue } from './queue/http-queue.js';
 import { QueueWorker } from './queue/worker.js';
 import { makeResolver } from './queue/uniqueness.js';
-import { writeGuestContext } from './queue/guest-context.js';
+import { readGuestFile, writeGuestContext } from './queue/guest-context.js';
 import { checkProfileConfig, startWhenReady } from './queue/preflight.js';
 
 const appVersion = process.env.APP_VERSION ?? 'dev';
@@ -64,6 +64,7 @@ function startQueueWorker(profile: NonNullable<typeof queueProfile>) {
         vms: vmService,
         writeContext: (node, vmid, data) =>
           writeGuestContext(px, node, vmid, data, { timeoutMs: profile.vm.guest_agent_timeout_s * 1000 }),
+        readGuestFile: (node, vmid, file) => readGuestFile(px, node, vmid, file),
         resolve: makeResolver(),
         log: (entry) => console.log(JSON.stringify({ ts: new Date().toISOString(), component: 'queue-worker', ...entry })),
       });
