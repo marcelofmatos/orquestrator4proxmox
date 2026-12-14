@@ -100,8 +100,20 @@ campo ficam num **perfil YAML** (`QUEUE_PROFILE_FILE`). Sem perfil, ou com `enab
 como antes. Perfil inválido com `enabled: true` impede o boot (os erros de perfil nunca ecoam valores, e erro
 de YAML mostra só arquivo e linha).
 
+- **Fases:** cada item devolvido pelo `claim` cai em uma de duas fases.
+  - `create` (`claim.accept_when` bate): o fluxo de clone descrito abaixo.
+  - `ready` (`claim.ready_when` bate, e só se `accept_when` não bateu): o worker acha a VM do próprio job
+    (mesmo nome, qemu, não template, com a marca `o4p-job` do mesmo id nas Notes) e lê, pelo guest agent, a
+    marca `vm.ready_marker`. Se o conteúdo for o id do job, envia `report.ready` com `{{event.id}}` fixo por
+    job (UUID v5 de `<jobId>:ambiente_ok`, para a fila deduplicar reenvios). Marca ausente, ilegível ou com
+    outro conteúdo = `ready_pending`: adia, sem report, e o lease vence. VM inexistente ou de outro job =
+    `failed` com `vm_missing`.
+
+  Por que a confirmação sai do o4p: a fila só aceita o aviso com um lease **vigente**, e quem tem lease é
+  quem fez o claim. O Ansible, no fim do onboarding, só grava em `/etc/o4p/ready` o id do job, e o o4p faz o
+  claim, vê a marca e confirma com o lease desse claim. Sem `ready_when` (default `{}`) a fase fica desligada.
 - **Polling:** `claim` a cada `poll_interval_s`, um pedido por vez, backoff exponencial em erro. Depois de
-  `created` o worker drena a fila sem esperar. Depois de `failed` espera `poll_interval_s`, para uma fila
+  `created` ou de um `ready` confirmado o worker drena a fila sem esperar. Depois de `failed` espera `poll_interval_s`, para uma fila
   envenenada não girar quente.
 - **Configuração da VM:** template e tag vêm só do perfil. O plano é fixo no perfil **ou** vem do pedido
   (`{{…}}`), sempre limitado a `vm.allowed_plans` (o plano fixo também é limitado pela lista, quando ela
@@ -119,11 +131,12 @@ de YAML mostra só arquivo e linha).
   o disco só cresce quando está menor que o plano. Outro
   job com o mesmo nome = conflito. A marca tem limite de 8 KiB (acima disso, `invalid_job`).
 - **Contexto na VM:** `/etc/o4p/job.json` (0600, dentro de `/etc/o4p` com 0700), gravado pelo guest agent,
-  para o Ansible confirmar à fila. O JSON tem limite de 60 KiB e não leva segredos. O `lease.until` gravado é
+  para o Ansible usar no onboarding. O JSON tem limite de 60 KiB e não leva segredos. O `lease.until` gravado é
   o do momento do claim (uma renovação depois não o atualiza). Só valores escalares de `guest_context` entram,
   e dois caminhos com o mesmo último segmento (a chave no JSON) invalidam o perfil.
 - **Logs:** JSON por etapa (`component: queue-worker`), sem segredos. Pedidos adiados aparecem como
-  `job_deferred`.
+  `job_deferred`. Na fase `ready`, `ready_pending` (com `reason`: `marker_unreadable` ou `marker_mismatch`)
+  quando a marca ainda não confere, e `ready_notified` quando o `report.ready` foi aceito.
 - **Rede:** o container precisa alcançar os DNS de `unique_check.dns`.
 - **Wildcard:** não use `public_hosts` sob um domínio com DNS wildcard (ex.: `*.marcelomatos.dev` tem um CNAME
   wildcard), porque todo nome resolveria e daria conflito.
@@ -155,8 +168,10 @@ Exemplo: [`docs/queue-profiles/neurama-hub.example.yaml`](docs/queue-profiles/ne
 | `claim.method` / `claim.body` | `POST` / — | Requisição que pede e reserva um item |
 | `claim.empty_when` | — | `caminho == valor`: quando verdadeiro, a fila está vazia |
 | `claim.map` | — | `campo do Job: caminho na resposta`. `id` e `client` são obrigatórios |
-| `claim.accept_when` | — | `caminho: valor` (todos precisam bater). Item que não bate é recusado (`not_accepted`) |
+| `claim.accept_when` | — | `caminho: valor` (todos precisam bater). Item que bate vai para a fase `create`. Item que não bate nem aqui nem em `ready_when` é recusado (`not_accepted`) |
+| `claim.ready_when` | `{}` | Mesmo formato de `accept_when`. Item que bate vai para a fase `ready`. Vazio = fase desligada |
 | `report.cloning` / `report.created` / `report.failed` / `report.renew` | — | Requisições opcionais, com `method`, `body` (templates `{{…}}`) e `url` (default `http.url`). `cloning` sai antes de pedir um clone novo (não na retentativa). Todo report tem `{{event.id}}`, um UUID novo por aviso |
+| `report.ready` | — | Requisição da fase `ready`, no mesmo formato. Obrigatória quando `claim.ready_when` está definido. Aqui `{{event.id}}` é fixo por job (UUID v5 de `<jobId>:ambiente_ok`) |
 | `vm.template_id` | — | Template a clonar |
 | `vm.plan` | — | Plano do template: fixo (`padrao`) ou do pedido (`"{{job.attrs.result.plan}}"`) |
 | `vm.allowed_plans` | `[]` | Planos aceitos. Obrigatório quando `vm.plan` tem `{{…}}`. Se preenchido, vale também para o plano fixo |
@@ -166,6 +181,7 @@ Exemplo: [`docs/queue-profiles/neurama-hub.example.yaml`](docs/queue-profiles/ne
 | `vm.reserved_names` | `[]` | Nomes proibidos |
 | `vm.guest_agent_timeout_s` | `300` | Espera máxima pelo guest agent antes de gravar o contexto |
 | `vm.clone_timeout_s` | `900` | Espera máxima pelo clone do template antes de configurar a VM |
+| `vm.ready_marker` | `/etc/o4p/ready` | Caminho absoluto da marca que o Ansible grava com o id do job no fim do onboarding (lida na fase `ready`) |
 | `vm.unique_check.dns` | `[]` | Pares `{server, suffix}`: resolve `<nome>.<suffix>` naquele servidor |
 | `vm.unique_check.public_hosts` | `[]` | Templates de nomes públicos que não podem existir. Não usar sob DNS wildcard |
 | `guest_context` | `[]` | Caminhos de `attrs` copiados para `/etc/o4p/job.json` |
@@ -186,12 +202,15 @@ flowchart LR
     end
     dns["DNS internos e publico"]
     pve["API Proxmox"]
-    vm["VM nova<br/>/etc/o4p/job.json"]
+    vm["VM do job<br/>/etc/o4p/job.json<br/>/etc/o4p/ready"]
+    ans["Ansible<br/>onboarding"]
 
-    w -->|"HTTPS + token"| Q
+    w -->|"HTTPS + token<br/>claim, report created e ready"| Q
     uniq -->|"DNS"| dns
     vs -->|"HTTPS API token"| pve
-    vs -->|"guest agent"| vm
+    vs -->|"guest agent: grava job.json"| vm
+    vs -->|"guest agent: le a marca ready"| vm
+    ans -->|"grava o id do job em /etc/o4p/ready"| vm
 ```
 
 ### Fluxo do worker
@@ -208,24 +227,40 @@ sequenceDiagram
         W->>Q: claim
         Q-->>W: pedido ou fila vazia
     end
-    W->>W: map, accept_when e valida o nome
-    W->>P: busca o nome no cluster
-    W->>D: resolve o nome nos sufixos e hosts publicos
-    alt falha de validacao, conflito, Proxmox ou contexto
-        W->>Q: report failed
-    else DNS ou Proxmox sem resposta, ou VM do job em clone
-        W->>W: adia, sem report, o lease vence
-    else nome livre ou retentativa do mesmo job
-        opt nome livre
-            W->>Q: report cloning
-            W->>P: clone do template com Notes o4p-job
+    W->>W: map, accept_when ou ready_when e valida o nome
+    alt fase ready
+        W->>P: acha a VM do job pelo nome e pela marca o4p-job
+        alt VM ausente ou de outro job
+            W->>Q: report failed vm_missing
+        else Proxmox sem resposta
+            W->>W: adia, sem report, o lease vence
+        else VM do job
+            W->>V: le /etc/o4p/ready pelo guest agent
+            alt conteudo igual ao id do job
+                W->>Q: report ready com event.id fixo por job
+            else marca ausente ou diferente
+                W->>W: ready_pending, adia sem report
+            end
         end
-        W->>P: tags, plano, Notes e disco
-        W->>P: garante a VM ligada
-        W->>V: grava /etc/o4p/job.json pelo guest agent
-        W->>Q: report created
+    else fase create
+        W->>P: busca o nome no cluster
+        W->>D: resolve o nome nos sufixos e hosts publicos
+        alt falha de validacao, conflito, Proxmox ou contexto
+            W->>Q: report failed
+        else DNS ou Proxmox sem resposta, ou VM do job em clone
+            W->>W: adia, sem report, o lease vence
+        else nome livre ou retentativa do mesmo job
+            opt nome livre
+                W->>Q: report cloning
+                W->>P: clone do template com Notes o4p-job
+            end
+            W->>P: tags, plano, Notes e disco
+            W->>P: garante a VM ligada
+            W->>V: grava /etc/o4p/job.json pelo guest agent
+            W->>Q: report created
+        end
     end
-    alt created
+    alt created ou ready confirmado
         W->>Q: claim de novo, sem esperar
     else failed, adiado ou fila vazia
         W->>W: espera poll_interval_s
