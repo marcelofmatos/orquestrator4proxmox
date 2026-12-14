@@ -143,9 +143,17 @@ export class QueueWorker {
 
   /** Fase ready: a VM do job tem a marca do Ansible = avisa a fila com o lease deste claim. */
   private async ready(job: Job, name: string, ctx: Ctx, fail: (code: string) => Promise<Outcome>): Promise<Outcome> {
-    const same = await this.d.vms.findByName(name);
-    const vm = same.length === 1 && same[0].type === 'qemu' && same[0].template !== 1 ? same[0] : undefined;
-    if (!vm || readJobMarkerId(await this.d.vms.getDescription(vm)) !== job.id) return fail('vm_missing');
+    let vm: ClusterVm | undefined;
+    try {
+      const same = await this.d.vms.findByName(name);
+      vm = same.length === 1 && same[0].type === 'qemu' && same[0].template !== 1 ? same[0] : undefined;
+      if (vm && readJobMarkerId(await this.d.vms.getDescription(vm)) !== job.id) vm = undefined;
+    } catch (e) {
+      // Proxmox sem resposta: adia como no create (sem report, o lease vence)
+      this.d.log({ event: 'job_deferred', job: job.id, name, reason: (e as Error).message });
+      return 'deferred';
+    }
+    if (!vm) return fail('vm_missing');
 
     let reason: string | undefined;
     try {

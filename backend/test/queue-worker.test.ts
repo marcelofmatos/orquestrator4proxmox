@@ -411,6 +411,15 @@ describe('QueueWorker fase ready (R3)', () => {
     expect(d.readGuestFile).not.toHaveBeenCalled();
   });
 
+  it.each(['findByName', 'getDescription'] as const)('Proxmox fora no %s adia sem report (como no create)', async (fn) => {
+    const { d, reports, logs } = readyDeps();
+    d.vms[fn] = vi.fn(async () => { throw new Error('erro proxmox 500'); });
+    expect(await run(d)).toBe('deferred');
+    expect(reports).toEqual([]);
+    expect(d.readGuestFile).not.toHaveBeenCalled();
+    expect(logs).toContainEqual({ event: 'job_deferred', job: JOB, name: 'acme', reason: 'erro proxmox 500' });
+  });
+
   it('VM de outro job = vm_missing', async () => {
     const { d, reports } = readyDeps();
     d.vms.getDescription = vi.fn(async () => buildJobMarker('outro-job'));
